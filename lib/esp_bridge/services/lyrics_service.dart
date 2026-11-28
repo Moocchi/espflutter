@@ -11,21 +11,42 @@ class LyricLine {
   LyricLine(this.timeMs, this.text);
 }
 
+/// Hasil pencarian lirik.
+class LyricsLookupResult {
+  /// Baris lirik bertimestamp; null jika tidak ketemu.
+  final List<LyricLine>? lines;
+
+  /// true jika gagal karena jaringan (DNS, timeout, rate-limit) -> layak dicoba lagi.
+  /// false + lines null = lirik memang tidak ada di LRCLIB.
+  final bool networkError;
+
+  const LyricsLookupResult(this.lines, {this.networkError = false});
+  bool get found => lines != null && lines!.isNotEmpty;
+}
+
+class _NetworkError implements Exception {
+  final String message;
+  _NetworkError(this.message);
+  @override
+  String toString() => message;
+}
+
 class LyricsService {
   static const String _cacheStorageKey = 'lyrics_cache_v1';
   static const int _maxCacheItems = 100;
   static const int _cacheTtlMs = 7 * 24 * 60 * 60 * 1000;
+  static const _headers = {'User-Agent': 'Ganci/1.0 (ESP32 lyrics display)'};
 
   static final LyricsService _instance = LyricsService._internal();
   factory LyricsService() => _instance;
   LyricsService._internal();
 
   http.Client _httpClient = http.Client();
-  final Future<void> _storageInit = Future<void>.value();
   List<LyricLine> _lines = [];
   int _activeIndex = -1;
   final Map<String, List<LyricLine>> _lyricsCache = {};
   final Map<String, int> _cacheUpdatedAt = {};
+  final Map<String, Future<LyricsLookupResult>> _inFlight = {};
   bool _storageReady = false;
   bool _storageInitStarted = false;
   Timer? _persistDebounce;
@@ -42,119 +63,94 @@ class LyricsService {
   bool get hasLyrics => _lines.isNotEmpty;
   String? lastError;
 
-  // ── Fetch & Parse ──────────────────────────────────────────────────────────
-  /// Fetch synced lyrics from LRCLIB for the given [track] and [artist].
-  /// Returns true if lyrics were found, false otherwise.
-  Future<bool> fetchLyrics(String track, String artist, {int? durationMs}) async {
+  static String keyFor(String track, String artist) =>
+      '${track.trim().toLowerCase()}|${artist.trim().toLowerCase()}';
+
+  /// Pasang lirik yang aktif (hanya dipanggil jika hasil masih untuk lagu yang sedang diputar).
+  void setLines(List<LyricLine> lines) {
+    _lines = List<LyricLine>.from(lines);
+    _activeIndex = -1;
+  }
+
+  /// Reset lyrics state (call when song changes)
+  void clear() {
+    _lines = [];
+    _activeIndex = -1;
+  }
+
+  // ── Pencarian ──────────────────────────────────────────────────────────────
+  /// Cari lirik bertimestamp di LRCLIB. TIDAK mengubah lirik aktif — pemanggil yang
+  /// memutuskan memakai hasilnya (mencegah hasil lagu lama menimpa lagu baru).
+  /// Permintaan untuk lagu yang sama digabung (tidak dobel request).
+  Future<LyricsLookupResult> lookup(String track, String artist, {int? durationSec}) {
+    final key = keyFor(track, artist);
+    final pending = _inFlight[key];
+    if (pending != null) return pending;
+    // PENTING: callback harus "void". `=> _inFlight.remove(key)` mengembalikan Future ini
+    // sendiri, sehingga whenComplete menunggu dirinya sendiri (deadlock, lirik tak pernah
+    // terkirim).
+    final f = _lookupImpl(track, artist, durationSec).whenComplete(() {
+      _inFlight.remove(key);
+    });
+    _inFlight[key] = f;
+    return f;
+  }
+
+  Future<LyricsLookupResult> _lookupImpl(String track, String artist, int? durationSec) async {
     lastError = null;
     await _ensureStorageReady();
 
-    _lines = [];
-    _activeIndex = -1;
+    final title = track.trim();
+    final artistRaw = artist.trim();
+    if (title.isEmpty) return const LyricsLookupResult(null);
 
-    if (track.isEmpty || artist.isEmpty) return false;
+    final cacheKey = keyFor(title, artistRaw);
+    final cached = _lyricsCache[cacheKey];
+    if (cached != null && cached.isNotEmpty) return LyricsLookupResult(List<LyricLine>.from(cached));
 
-    // Samakan logic pencarian dengan app lain: gunakan artis utama saja
-    final cleanArtist = artist.split(',').first.trim();
-    final primaryKey = _makeCacheKey(track, artist);
+    final nTitle = normalizeTrackTitle(title);
+    final pArtist = normalizeArtist(artistRaw);
+    final dur = (durationSec != null && durationSec > 0) ? durationSec : null;
 
-    final cachedPrimary = _lyricsCache[primaryKey];
-    if (cachedPrimary != null && cachedPrimary.isNotEmpty) {
-      _lines = List<LyricLine>.from(cachedPrimary);
-      return true;
-    }
-
-    int? durationSec;
-    if (durationMs != null && durationMs > 0) {
-      // Android mediaSession reports duration inconsistently:
-      // Some apps report milliseconds (e.g. 240000), others seconds (e.g. 240).
-      // Heuristic: if value > 10000, it's almost certainly milliseconds.
-      if (durationMs > 10000) {
-        durationSec = (durationMs / 1000).round();
-      } else {
-        // Could be seconds already (e.g. 240) or very short audio in ms.
-        // Treat as seconds if > 10 (unlikely to have >10s audio reported as ms).
-        durationSec = durationMs > 10 ? durationMs : null;
+    try {
+      // 1) Direct GET (paling presisi): kombinasi judul asli/normal x artis utama/asli.
+      final getCombos = <List<String>>[
+        [title, pArtist],
+        if (nTitle != title) [nTitle, pArtist],
+        if (pArtist != artistRaw && artistRaw.isNotEmpty) [title, artistRaw],
+      ];
+      for (final c in getCombos) {
+        if (c[1].isEmpty) continue;
+        final lines = await _get(c[0], c[1], dur) ?? (dur != null ? await _get(c[0], c[1], null) : null);
+        if (lines != null) return _remember(cacheKey, lines);
       }
-    }
 
-    // ══════════════════════════════════════════════════════════════════
-    // STRATEGI PENCARIAN (dioptimalkan berdasarkan perilaku LRCLIB):
-    //
-    // LRCLIB /api/search SANGAT ketat soal durasi — selisih 1 detik = 0 hasil.
-    // Oleh karena itu, pencarian search/q dilakukan TANPA durasi dulu.
-    // Durasi hanya dipakai untuk /api/get (direct lookup) sebagai filter presisi.
-    // ══════════════════════════════════════════════════════════════════
-    int maxRetries = 4;
-    
-    while (maxRetries > 0) {
-      try {
-        // ── Langkah 1: Direct GET (dengan durasi jika ada, paling presisi) ──
-        bool found = false;
-        if (durationSec != null && durationSec > 0) {
-          found = await _fetchByGet(
-            track: track,
-            artist: cleanArtist,
-            durationSec: durationSec,
-          );
-        }
-
-        // ── Langkah 2: Direct GET tanpa durasi ──
-        if (!found) {
-          found = await _fetchByGet(
-            track: track,
-            artist: cleanArtist,
-          );
-        }
-
-        // ── Langkah 3: Search dengan parameter terpisah (track_name & artist_name) ──
-        if (!found) {
-          found = await _fetchBySearch(track: track, artist: cleanArtist);
-        }
-
-        // ── Langkah 4: Search dengan query digabung '$cleanArtist $track' ──
-        if (!found) {
-          found = await _fetchByQ(query: '$cleanArtist $track');
-        }
-
-        // ── Langkah 5: Search dengan query digabung dibalik '$track $cleanArtist' ──
-        if (!found) {
-          found = await _fetchByQ(query: '$track $cleanArtist');
-        }
-
-        // ── Langkah 6: Search hanya judul lagu yang dibersihkan dari kurung/tag ──
-        if (!found) {
-          final cleanTrack = track.replaceAll(RegExp(r'\([^\)]*\)|\[[^\]]*\]'), '').split(' - ').first.trim();
-          if (cleanTrack.isNotEmpty) {
-            found = await _fetchBySearch(track: cleanTrack);
-            if (!found && cleanTrack != track) {
-              found = await _fetchByQ(query: cleanTrack);
-            }
-          } else {
-            found = await _fetchBySearch(track: track);
-          }
-        }
-
-        if (found) {
-          _saveCache(primaryKey);
-          return true;
-        }
-
-        // Jika sampai sini, berarti API jalan tapi lirik memang tidak ada di database.
-        break;
-      } catch (e) {
-        lastError = e.toString();
-        maxRetries--;
-        if (kDebugMode) print('[Lyrics] Network error, retry left: $maxRetries — $e');
-        // Buat HTTP client baru agar DNS cache & koneksi basi di-flush
-        _resetHttpClient();
-        if (maxRetries > 0) {
-          await Future.delayed(const Duration(seconds: 4));
-        }
+      // 2) Search: pilih hasil terbaik (judul, artis, durasi) — bukan sekadar hasil pertama.
+      final searches = <Map<String, String>>[
+        if (pArtist.isNotEmpty) {'track_name': nTitle, 'artist_name': pArtist},
+        if (pArtist.isNotEmpty && nTitle != title) {'track_name': title, 'artist_name': pArtist},
+        if (pArtist.isNotEmpty) {'q': '$pArtist $nTitle'},
+        {'q': nTitle},
+      ];
+      for (final params in searches) {
+        final lines = await _search(params, nTitle, pArtist, dur);
+        if (lines != null) return _remember(cacheKey, lines);
       }
+      return const LyricsLookupResult(null);
+    } on _NetworkError catch (e) {
+      lastError = e.message;
+      _resetHttpClient();
+      return const LyricsLookupResult(null, networkError: true);
     }
+  }
 
-    return false;
+  LyricsLookupResult _remember(String key, List<LyricLine> lines) {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    _lyricsCache[key] = List<LyricLine>.from(lines);
+    _cacheUpdatedAt[key] = nowMs;
+    _trimCache();
+    _schedulePersistCache();
+    return LyricsLookupResult(lines);
   }
 
   void _resetHttpClient() {
@@ -164,170 +160,190 @@ class LyricsService {
     _httpClient = http.Client();
   }
 
-  Future<bool> _fetchByGet({required String track, required String artist, int? durationSec}) async {
+  Future<http.Response> _httpGet(Uri uri) async {
+    if (kDebugMode) print('[Lyrics] GET $uri');
     try {
-      final Map<String, dynamic> query = {
-        'track_name': track,
-        'artist_name': artist,
-      };
-      if (durationSec != null && durationSec > 0) {
-        query['duration'] = durationSec.toString();
+      final res = await _httpClient.get(uri, headers: _headers).timeout(const Duration(seconds: 8));
+      if (res.statusCode == 429 || res.statusCode >= 500) {
+        throw _NetworkError('HTTP ${res.statusCode}');
       }
-
-      final uri = Uri.https('lrclib.net', '/api/get', query);
-      if (kDebugMode) print('[Lyrics] Fetching GET: $uri');
-
-      final response = await _httpClient
-          .get(
-            uri,
-            headers: {
-              'User-Agent': 'SpotfyESP/1.0 (https://github.com/user/esp-test)',
-            },
-          )
-          .timeout(const Duration(seconds: 8));
-
-      if (response.statusCode == 200) {
-        final json = jsonDecode(response.body);
-        final syncedLrc = json['syncedLyrics'] as String?;
-        if (syncedLrc != null && syncedLrc.isNotEmpty) {
-          _lines = _parseLrc(syncedLrc);
-          if (kDebugMode) {
-            print('[Lyrics] Loaded ${_lines.length} lines for "$track"');
-          }
-          return _lines.isNotEmpty;
-        }
-      }
+      return res;
+    } on _NetworkError {
+      rethrow;
     } catch (e) {
-      if (kDebugMode) print('[Lyrics] Fetch error: $e');
-      // Rethrow network errors so outer retry loop can handle them
-      if (_isNetworkError(e)) rethrow;
+      if (_isNetworkError(e)) throw _NetworkError(e.toString());
+      rethrow;
     }
-    return false;
   }
 
-  Future<bool> _fetchBySearch({required String track, String? artist, int? durationSec}) async {
+  /// /api/get — cocok persis judul & artis (+ durasi ±2 dtk jika ada).
+  Future<List<LyricLine>?> _get(String track, String artist, int? durationSec) async {
+    final query = <String, String>{'track_name': track, 'artist_name': artist};
+    if (durationSec != null) query['duration'] = durationSec.toString();
     try {
-      final query = <String, String>{'track_name': track};
-      if (artist != null && artist.isNotEmpty) {
-        query['artist_name'] = artist;
-      }
-      if (durationSec != null && durationSec > 0) {
-        query['duration'] = durationSec.toString();
-      }
-
-      final uri = Uri.https('lrclib.net', '/api/search', query);
-      if (kDebugMode) print('[Lyrics] Search: $uri');
-
-      final response = await _httpClient
-          .get(
-            uri,
-            headers: {
-              'User-Agent': 'SpotfyESP/1.0 (https://github.com/user/esp-test)',
-            },
-          )
-          .timeout(const Duration(seconds: 8));
-
-      if (response.statusCode != 200) {
-        return false;
-      }
-
-      final data = jsonDecode(response.body);
-      if (data is! List) {
-        return false;
-      }
-
-      for (final item in data) {
-        if (item is! Map) continue;
-        final syncedLrc = item['syncedLyrics'] as String?;
-        if (syncedLrc == null || syncedLrc.isEmpty) continue;
-        final parsed = _parseLrc(syncedLrc);
-        if (parsed.isNotEmpty) {
-          _lines = parsed;
-          if (kDebugMode) {
-            print('[Lyrics] Loaded ${_lines.length} lines from search for "$track"');
-          }
-          return true;
-        }
-      }
+      final res = await _httpGet(Uri.https('lrclib.net', '/api/get', query));
+      if (res.statusCode != 200) return null;
+      final json = jsonDecode(utf8.decode(res.bodyBytes));
+      if (json is! Map) return null;
+      return _linesFromItem(json);
+    } on _NetworkError {
+      rethrow;
     } catch (e) {
-      if (kDebugMode) print('[Lyrics] Search error: $e');
-      if (_isNetworkError(e)) rethrow;
+      if (kDebugMode) print('[Lyrics] get error: $e');
+      return null;
     }
-
-    return false;
   }
 
-  Future<bool> _fetchByQ({required String query, int? durationSec}) async {
+  /// /api/search — ambil hasil dengan skor kecocokan tertinggi.
+  Future<List<LyricLine>?> _search(Map<String, String> params, String nTitle, String pArtist, int? durationSec) async {
     try {
-      final q = <String, String>{'q': query};
-      if (durationSec != null && durationSec > 0) {
-        q['duration'] = durationSec.toString();
-      }
-      final uri = Uri.https('lrclib.net', '/api/search', q);
-      if (kDebugMode) print('[Lyrics] Search by Q: $uri');
+      final res = await _httpGet(Uri.https('lrclib.net', '/api/search', params));
+      if (res.statusCode != 200) return null;
+      final data = jsonDecode(utf8.decode(res.bodyBytes));
+      if (data is! List) return null;
 
-      final response = await _httpClient
-          .get(
-            uri,
-            headers: {
-              'User-Agent': 'SpotfyESP/1.0 (https://github.com/user/esp-test)',
-            },
-          )
-          .timeout(const Duration(seconds: 8));
+      final wantTitle = _norm(nTitle);
+      final wantArtist = _norm(pArtist);
 
-      if (response.statusCode != 200) {
-        return false;
-      }
-
-      final data = jsonDecode(response.body);
-      if (data is! List) return false;
-
+      int bestScore = -1;
+      List<LyricLine>? best;
       for (final item in data) {
         if (item is! Map) continue;
-        final syncedLrc = item['syncedLyrics'] as String?;
-        if (syncedLrc == null || syncedLrc.isEmpty) continue;
-        final parsed = _parseLrc(syncedLrc);
-        if (parsed.isNotEmpty) {
-          _lines = parsed;
-          if (kDebugMode) {
-            print('[Lyrics] Loaded ${_lines.length} lines from "Q" search for "$query"');
-          }
-          return true;
+        final lines = _linesFromItem(item);
+        if (lines == null) continue;
+
+        final gotTitle = _norm(normalizeTrackTitle(item['trackName']?.toString() ?? ''));
+        final gotArtist = _norm(item['artistName']?.toString() ?? '');
+        int titleSim = 0;
+        if (gotTitle.isNotEmpty && gotTitle == wantTitle) {
+          titleSim = 3;
+        } else if (gotTitle.isNotEmpty && wantTitle.isNotEmpty &&
+            (gotTitle.contains(wantTitle) || wantTitle.contains(gotTitle))) {
+          titleSim = 2;
+        }
+        if (titleSim == 0) continue;
+
+        final artistSim = (wantArtist.isNotEmpty && gotArtist.isNotEmpty &&
+                (gotArtist.contains(wantArtist) || wantArtist.contains(gotArtist)))
+            ? 2
+            : 0;
+
+        int durScore = 0;
+        final itemDur = (item['duration'] as num?)?.round();
+        if (durationSec != null && itemDur != null) {
+          final diff = (itemDur - durationSec).abs();
+          durScore = diff <= 2 ? 3 : diff <= 5 ? 2 : diff <= 10 ? 1 : -3;
+        }
+
+        // Wajib cocok artis atau durasi agar tidak salah lagu. Jika artis tidak
+        // diketahui, judul harus sama persis.
+        if (wantArtist.isEmpty) {
+          if (titleSim < 3 && durScore < 2) continue;
+        } else if (artistSim == 0 && durScore < 2) {
+          continue;
+        }
+
+        final score = titleSim * 2 + artistSim * 2 + durScore;
+        if (score > bestScore) {
+          bestScore = score;
+          best = lines;
         }
       }
+      if (best != null && kDebugMode) print('[Lyrics] search match score=$bestScore');
+      return best;
+    } on _NetworkError {
+      rethrow;
     } catch (e) {
-      if (kDebugMode) print('[Lyrics] Q Search error: $e');
-      if (_isNetworkError(e)) rethrow;
+      if (kDebugMode) print('[Lyrics] search error: $e');
+      return null;
     }
-    return false;
+  }
+
+  List<LyricLine>? _linesFromItem(Map item) {
+    final synced = item['syncedLyrics'] as String?;
+    if (synced != null && synced.isNotEmpty) {
+      final parsed = _parseLrc(synced);
+      if (parsed.isNotEmpty) return parsed;
+    }
+    if (item['instrumental'] == true) {
+      return [LyricLine(0, '(Instrumental)')];
+    }
+    return null;
   }
 
   /// Deteksi apakah error adalah masalah jaringan (DNS, timeout, socket).
-  /// Error jenis ini layak di-retry, bukan langsung menyerah.
   static bool _isNetworkError(Object e) {
     final msg = e.toString().toLowerCase();
     return msg.contains('socketexception') ||
         msg.contains('failed host lookup') ||
         msg.contains('connection refused') ||
         msg.contains('connection reset') ||
+        msg.contains('connection closed') ||
         msg.contains('network is unreachable') ||
+        msg.contains('handshake') ||
         msg.contains('timeout') ||
         msg.contains('clientexception');
   }
 
-  String _makeCacheKey(String track, String artist) {
-    return '${track.trim().toLowerCase()}|${artist.trim().toLowerCase()}';
+  /// Huruf kecil, buang tanda baca & spasi (huruf non-Latin dipertahankan).
+  static String _norm(String s) =>
+      s.toLowerCase().replaceAll(RegExp(r'[^\p{L}\p{N}]+', unicode: true), '');
+
+  /// Bersihkan judul dari tambahan seperti (feat. X), [Live], - Remastered 2011, (Official Video).
+  static String normalizeTrackTitle(String track) {
+    var t = track.trim();
+    t = t.replaceAll(RegExp(r'\s*\([^)]*\)'), '');
+    t = t.replaceAll(RegExp(r'\s*\[[^\]]*\]'), '');
+    t = t.replaceAll(RegExp(r'\s*【[^】]*】'), '');
+    t = t.replaceAll(
+        RegExp(r'\s+[-–—|]\s+.*\b(remaster(ed)?|live|version|edit|mix|mono|stereo|radio|acoustic|single|ep|from|official|video|audio|lyrics?|mv)\b.*$',
+            caseSensitive: false),
+        '');
+    t = t.replaceAll(RegExp(r'\s+(feat|ft)\.?\s+.*$', caseSensitive: false), '');
+    t = t.trim();
+    return t.isEmpty ? track.trim() : t;
   }
 
-  void _saveCache(String key) {
-    if (_lines.isEmpty) return;
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    _lyricsCache[key] = List<LyricLine>.from(_lines);
-    _cacheUpdatedAt[key] = nowMs;
-    _trimCache();
-    _schedulePersistCache();
+  /// Ambil artis utama: "A, B" / "A & B" / "A feat. B" / "A x B" / "A - Topic" -> "A".
+  static String normalizeArtist(String artist) {
+    var a = artist.trim();
+    a = a.replaceAll(RegExp(r'\s+-\s+Topic$', caseSensitive: false), '');
+    a = a.replaceAll(RegExp(r'VEVO$', caseSensitive: false), '');
+    a = a.split(RegExp(r'\s*[,;/•、]\s*')).first;
+    a = a.split(RegExp(r'\s+&\s+')).first;
+    a = a.split(RegExp(r'\s+(feat|ft)\.?\s+', caseSensitive: false)).first;
+    a = a.split(RegExp(r'\s+x\s+', caseSensitive: false)).first;
+    return a.trim();
   }
 
+  /// Parse LRC format: `[mm:ss.xx] Lyric text`
+  List<LyricLine> _parseLrc(String lrc) {
+    final lines = <LyricLine>[];
+    // Matches: [01:23.45] or [01:23.456] or [01:23]
+    final regex = RegExp(r'\[(\d+):(\d+)(?:[.:](\d+))?\](.*)');
+
+    for (final line in lrc.split('\n')) {
+      final match = regex.firstMatch(line.trim());
+      if (match != null) {
+        final minutes = int.parse(match.group(1)!);
+        final seconds = int.parse(match.group(2)!);
+        final centis = match.group(3);
+        int ms = (minutes * 60 + seconds) * 1000;
+        if (centis != null) {
+          final centiVal = int.parse(centis.padRight(3, '0').substring(0, 3));
+          ms += centiVal;
+        }
+        final text = match.group(4)!.trim();
+        if (text.isNotEmpty) {
+          lines.add(LyricLine(ms, text));
+        }
+      }
+    }
+    lines.sort((a, b) => a.timeMs.compareTo(b.timeMs));
+    return lines;
+  }
+
+  // ── Cache (SharedPreferences) ──────────────────────────────────────────────
   Future<void> _ensureStorageReady() async {
     if (_storageReady) return;
     if (_storageInitStarted) {
@@ -341,16 +357,10 @@ class LyricsService {
     try {
       final prefs = await SharedPreferences.getInstance();
       final raw = prefs.getString(_cacheStorageKey);
-      if (raw == null || raw.isEmpty) {
-        _storageReady = true;
-        return;
-      }
+      if (raw == null || raw.isEmpty) return;
 
       final decoded = jsonDecode(raw);
-      if (decoded is! List) {
-        _storageReady = true;
-        return;
-      }
+      if (decoded is! List) return;
 
       final nowMs = DateTime.now().millisecondsSinceEpoch;
       for (final item in decoded) {
@@ -379,9 +389,7 @@ class LyricsService {
 
       _trimCache();
     } catch (e) {
-      if (kDebugMode) {
-        print('[Lyrics] cache load failed: $e');
-      }
+      if (kDebugMode) print('[Lyrics] cache load failed: $e');
     } finally {
       _storageReady = true;
     }
@@ -389,12 +397,9 @@ class LyricsService {
 
   void _trimCache() {
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-
     final expiredKeys = <String>[];
     for (final entry in _cacheUpdatedAt.entries) {
-      if (nowMs - entry.value > _cacheTtlMs) {
-        expiredKeys.add(entry.key);
-      }
+      if (nowMs - entry.value > _cacheTtlMs) expiredKeys.add(entry.key);
     }
     for (final key in expiredKeys) {
       _cacheUpdatedAt.remove(key);
@@ -424,80 +429,21 @@ class LyricsService {
     try {
       final prefs = await SharedPreferences.getInstance();
       final payload = <Map<String, dynamic>>[];
-
       final entries = _cacheUpdatedAt.entries.toList()
         ..sort((a, b) => b.value.compareTo(a.value));
-
       for (final entry in entries.take(_maxCacheItems)) {
-        final key = entry.key;
-        final lines = _lyricsCache[key];
+        final lines = _lyricsCache[entry.key];
         if (lines == null || lines.isEmpty) continue;
-
         payload.add({
-          'k': key,
+          'k': entry.key,
           'u': entry.value,
           'l': lines.map((e) => [e.timeMs, e.text]).toList(),
         });
       }
-
       await prefs.setString(_cacheStorageKey, jsonEncode(payload));
     } catch (e) {
-      if (kDebugMode) {
-        print('[Lyrics] cache persist failed: $e');
-      }
+      if (kDebugMode) print('[Lyrics] cache persist failed: $e');
     }
-  }
-
-  String _normalizeTrackTitle(String track) {
-    var t = track.trim();
-    t = t.replaceAll(RegExp(r'\s*\([^)]*\)'), '');
-    t = t.replaceAll(RegExp(r'\s*\[[^\]]*\]'), '');
-    t = t.replaceAll(RegExp(r'\s+-\s+(Remaster(ed)?|Live|Version.*)$', caseSensitive: false), '');
-    t = t.replaceAll(RegExp(r'\s+feat\.?\s+.*$', caseSensitive: false), '');
-    // Apple Music sering menambahkan - Single atau - EP
-    t = t.replaceAll(RegExp(r'\s+-\s+Single$', caseSensitive: false), '');
-    t = t.replaceAll(RegExp(r'\s+-\s+EP$', caseSensitive: false), '');
-    return t.trim();
-  }
-
-  String _normalizeArtist(String artist) {
-    var a = artist.trim();
-    // Apple Music & beberapa layanan sering menggabung artis dengan Koma atau & atau x
-    // Lrclib biasanya mewajibkan tepat artis utama atau dibuang sama sekali
-    a = a.split(',').first;
-    a = a.split('&').first;
-    a = a.split(RegExp(r'\s+feat\.?\s+', caseSensitive: false)).first;
-    a = a.split(RegExp(r'\s+ft\.?\s+', caseSensitive: false)).first;
-    a = a.split(' x ').first;
-    return a.trim();
-  }
-
-  /// Parse LRC format: `[mm:ss.xx] Lyric text`
-  List<LyricLine> _parseLrc(String lrc) {
-    final lines = <LyricLine>[];
-    // Matches: [01:23.45] or [01:23.456] or [01:23]
-    final regex = RegExp(r'\[(\d+):(\d+)(?:\.(\d+))?\](.*)');
-
-    for (final line in lrc.split('\n')) {
-      final match = regex.firstMatch(line.trim());
-      if (match != null) {
-        final minutes = int.parse(match.group(1)!);
-        final seconds = int.parse(match.group(2)!);
-        final centis = match.group(3);
-        int ms = (minutes * 60 + seconds) * 1000;
-        if (centis != null) {
-          // centis might be 2 or 3 digits
-          final centiVal = int.parse(centis.padRight(3, '0').substring(0, 3));
-          ms += centiVal;
-        }
-        final text = match.group(4)!.trim();
-        if (text.isNotEmpty) {
-          lines.add(LyricLine(ms, text));
-        }
-      }
-    }
-    lines.sort((a, b) => a.timeMs.compareTo(b.timeMs));
-    return lines;
   }
 
   // ── Seeking ────────────────────────────────────────────────────────────────
@@ -505,8 +451,6 @@ class LyricsService {
   /// Returns [true] if the active line changed (caller should push to ESP32).
   bool updatePosition(int positionMs) {
     if (_lines.isEmpty) return false;
-
-    // Find the last line whose timestamp <= positionMs
     int newIndex = -1;
     for (int i = 0; i < _lines.length; i++) {
       if (_lines[i].timeMs <= positionMs) {
@@ -515,17 +459,10 @@ class LyricsService {
         break;
       }
     }
-
     if (newIndex != _activeIndex) {
       _activeIndex = newIndex;
-      return true; // active line changed
+      return true;
     }
     return false;
-  }
-
-  /// Reset lyrics state (call when song changes)
-  void clear() {
-    _lines = [];
-    _activeIndex = -1;
   }
 }

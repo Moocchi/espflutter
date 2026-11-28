@@ -1,11 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import 'esp_bridge/services/system_media_service.dart';
 import 'providers/app_state.dart';
 import 'screens/home_screen.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  // Sinkronisasi lagu -> Ganci dimulai sejak aplikasi (atau service background) start,
+  // tidak menunggu halaman tertentu dibuka.
+  SystemMediaBridgeService().init();
   runApp(
     MultiProvider(
       providers: [

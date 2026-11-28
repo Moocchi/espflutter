@@ -133,11 +133,10 @@ class EspApTransferService {
     String baseUrl,
     List<PlatformFile> files, {
     String targetDirectory = '/',
+    void Function(int currentFile, int totalFiles, double progress, String fileName)? onProgress,
   }) async {
     if (files.isEmpty) return;
-
     final normalizedDir = _normalizeTargetDirectory(targetDirectory);
-    final request = http.MultipartRequest('POST', _uri(baseUrl, '/upload'));
 
     for (int i = 0; i < files.length; i++) {
       final file = files[i];
@@ -147,18 +146,21 @@ class EspApTransferService {
       }
 
       final remotePath = _buildRemotePath(normalizedDir, file.name);
+      final request = http.MultipartRequest('POST', _uri(baseUrl, '/upload'));
       request.files.add(
         http.MultipartFile.fromBytes(
-          'file$i',
+          'file',
           bytes,
           filename: remotePath,
         ),
       );
-    }
 
-    final streamed = await request.send();
-    if (streamed.statusCode != 200) {
-      throw Exception('Bulk upload failed (${streamed.statusCode})');
+      final streamed = await _client.send(request).timeout(const Duration(seconds: 45));
+      if (streamed.statusCode != 200) {
+        throw Exception('Upload ${file.name} gagal (${streamed.statusCode})');
+      }
+
+      onProgress?.call(i + 1, files.length, (i + 1) / files.length, file.name);
     }
   }
 

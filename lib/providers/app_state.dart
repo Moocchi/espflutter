@@ -315,13 +315,34 @@ class AppState extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final processed = await compute(
-        _processGifEditorFramesIsolate,
-        _ProcessGifEditorArgs(
-          _gifEditorSourceFrames.map((f) => f.sourceImage).toList(),
-          gifEditorSettings,
-        ),
-      );
+      final totalFrames = _gifEditorSourceFrames.length;
+      List<img.Image> processed;
+      if (totalFrames > 4) {
+        // Multi-threaded parallel processing: bagi frame ke beberapa worker CPU
+        final int numChunks = Platform.numberOfProcessors.clamp(2, 6);
+        final int chunkSize = (totalFrames / numChunks).ceil();
+        final futures = <Future<List<img.Image>>>[];
+
+        for (int i = 0; i < totalFrames; i += chunkSize) {
+          final end = (i + chunkSize < totalFrames) ? i + chunkSize : totalFrames;
+          final chunk = _gifEditorSourceFrames.sublist(i, end).map((f) => f.sourceImage).toList();
+          futures.add(compute(
+            _processGifEditorFramesIsolate,
+            _ProcessGifEditorArgs(chunk, gifEditorSettings),
+          ));
+        }
+
+        final results = await Future.wait(futures);
+        processed = results.expand((list) => list).toList();
+      } else {
+        processed = await compute(
+          _processGifEditorFramesIsolate,
+          _ProcessGifEditorArgs(
+            _gifEditorSourceFrames.map((f) => f.sourceImage).toList(),
+            gifEditorSettings,
+          ),
+        );
+      }
 
       final outputFrames = <ImageFrame>[];
       for (int i = 0; i < processed.length; i++) {

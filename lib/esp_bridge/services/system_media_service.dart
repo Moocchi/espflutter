@@ -1,10 +1,17 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:ganci/services/network_binding_service.dart';
 import 'media_controller_compat.dart';
 import 'ble_service.dart';
 import 'lyrics_service.dart';
 
+/// Jembatan lagu HP -> Ganci (ESP32): judul, artis, posisi, status, album art & lirik.
+///
+/// Sinkronisasi SELALU berjalan (tidak tergantung tab mana yang dibuka, dan tetap
+/// jalan di background lewat GanciForegroundService). Tab ESP Bridge hanya
+/// menentukan kapan UI di aplikasi ikut diperbarui.
 class SystemMediaBridgeService {
   static final SystemMediaBridgeService _instance =
       SystemMediaBridgeService._internal();
@@ -15,27 +22,46 @@ class SystemMediaBridgeService {
 
   final BleService _bleService = BleService();
   final LyricsService _lyricsService = LyricsService();
-  Timer? _metadataTimer; // cek title/artist/status tiap 2 detik
-  Timer? _priorityTimer; // kirim posisi+lirik tiap 250ms (PRIORITAS)
+  Timer? _metadataTimer; // cek metadata tiap 2 detik (cadangan event native)
+  Timer? _priorityTimer; // posisi + lirik tiap 160ms
+  Timer? _mediaEventDebounce;
   bool _priorityBusy = false;
-  bool _metadataBusy = false;
+  bool _initialized = false;
+  bool _uiVisible = false; // halaman ESP Bridge sedang tampil
   bool _scannerModeActive = false;
   bool _uiBusy = false;
   DateTime _uiBusyHoldUntil = DateTime.fromMillisecondsSinceEpoch(0);
-  DateTime _lastScannerPriorityPoll = DateTime.fromMillisecondsSinceEpoch(0);
-  DateTime _lastScannerMetadataPoll = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastUiEmitAt = DateTime.fromMillisecondsSinceEpoch(0);
   StreamSubscription<BleStatus>? _bleStatusSub;
-  String _lastLyricsKey = '';
-  int _lyricsCooldownUntilMs = 0;
-  int _lastLyricsDurationMs = 0;
+  StreamSubscription<int>? _controlSub;
+  Future<void> _metaChain = Future.value();
 
-  // State terkini
+  // State terkini (yang sudah dikirim ke ESP)
   String _currentTitle = '';
   String _currentArtist = '';
   int _currentDuration = 0;
   int _currentPosition = 0;
   bool _isPlaying = false;
+  MediaInfo? _latest;
+
+  // Album art
+  String _artSentKey = ''; // lagu|artis|art yang SUDAH diterima ESP
+  String _artPendingKey = '';
+  String _artFailedKey = '';
+  int _artGen = 0;
+  int _artFailCount = 0;
+  int _artRetryAtMs = 0;
+
+  // Lirik
+  String _lyricsSongKey = '';
+  String _lyricsInFlightKey = '';
+  int _lyricsAttempts = 0;
+  int _lyricsRetryAtMs = 0;
+  bool _lyricsNotFound = false;
+  bool _lyricsTriedWithDuration = false;
+  int _songChangedAtMs = 0;
+  Timer? _lyricsMsgClear;
+  Timer? _lyricsWaitTimer;
 
   final _mediaUpdateController = StreamController<MediaInfo>.broadcast();
   Stream<MediaInfo> get mediaStream => _mediaUpdateController.stream;
@@ -44,85 +70,77 @@ class SystemMediaBridgeService {
 
   bool _hasPermission = false;
   bool get hasPermission => _hasPermission;
-  bool _bridgeActive = false;
+
+  bool get _connected => _bleService.currentStatus == BleStatus.connected;
+  int get _nowMs => DateTime.now().millisecondsSinceEpoch;
 
   Future<void> init() async {
-    // 1) Cek izin, jika belum ada baru minta (tapi jangan paksa buka setting di init)
+    if (_initialized) return;
+    _initialized = true;
+
     _hasPermission = await FlutterMediaController.isPermissionGranted();
 
-    // 2) Dengarkan perintah dari tombol ESP32 via BLE
-    _bleService.controlStream.listen((command) {
-      _handleEspCommand(command);
-    });
+    // Native memberi tahu setiap lagu/status berubah -> proses seketika.
+    FlutterMediaController.setMediaChangedHandler(_onNativeMediaChanged);
+
+    // Perintah tombol dari ESP32 (prev / play-pause / next)
+    _controlSub = _bleService.controlStream.listen(_handleEspCommand);
 
     _bleStatusSub = _bleService.statusStream.listen((status) {
       if (status == BleStatus.connected) {
-        unawaited(syncState());
-        if (_lyricsService.hasLyrics) {
-          unawaited(_bleService.sendLyrics(
-            _lyricsService.prevLine,
-            _lyricsService.activeLine,
-            _lyricsService.nextLine,
-          ));
-        }
+        // ESP bisa saja baru restart: kirim ulang album art & lirik.
+        _artSentKey = '';
+        _artPendingKey = '';
+        _artFailCount = 0;
+        _artRetryAtMs = 0;
+        _artGen++;
+        unawaited(_onConnected());
       }
     });
 
-    // Polling dimulai hanya saat halaman ESP Bridge aktif.
-    if (_hasPermission && _bridgeActive) {
-      _startPolling();
-    }
-
-    // Inisialisasi koneksi BLE otomatis saat aplikasi dibuka
+    _startPolling();
     unawaited(_bleService.scanAndConnect());
   }
 
-  Future<void> setBridgeActive(bool active) async {
-    _bridgeActive = active;
-    if (!active) {
-      _stopPolling();
-      _scannerModeActive = false;
-      return;
+  Future<void> _onConnected() async {
+    await syncState();
+    if (_lyricsService.hasLyrics) {
+      final pos = FlutterMediaController.getEstimatedPositionMs();
+      _lyricsService.updatePosition(pos);
+      await _bleService.sendLyrics(
+        _lyricsService.prevLine,
+        _lyricsService.activeLine,
+        _lyricsService.nextLine,
+      );
     }
-    await checkPermissionStatus();
-    if (_hasPermission) {
-      _startPolling();
-    }
+    final info = _latest;
+    if (info != null) _maybeSendArt(info);
   }
 
-  void _stopPolling() {
-    _metadataTimer?.cancel();
-    _priorityTimer?.cancel();
-    _metadataTimer = null;
-    _priorityTimer = null;
-    _priorityBusy = false;
-    _metadataBusy = false;
+  /// Hanya mengatur pembaruan UI; sinkronisasi ke ESP tetap berjalan.
+  Future<void> setBridgeActive(bool active) async {
+    _uiVisible = active;
+    if (active) {
+      await checkPermissionStatus();
+      final info = _latest;
+      if (info != null) {
+        _mediaUpdateController.add(info);
+        _lastEmittedInfo = info;
+      }
+    }
   }
 
   Future<void> requestPermission() async {
     await FlutterMediaController.requestPermissions();
     _hasPermission = await FlutterMediaController.isPermissionGranted();
-    if (_hasPermission && _bridgeActive) {
-      _startPolling();
-    }
   }
 
   Future<void> checkPermissionStatus() async {
-    final wasGranted = _hasPermission;
     _hasPermission = await FlutterMediaController.isPermissionGranted();
-    if (!wasGranted && _hasPermission && _bridgeActive) {
-      _startPolling();
-    } else if (wasGranted && !_hasPermission) {
-      _stopPolling();
-    }
   }
-
-  int _permissionErrorCount = 0;
 
   void setScannerMode(bool active) {
     _scannerModeActive = active;
-    _lastScannerPriorityPoll = DateTime.fromMillisecondsSinceEpoch(0);
-    _lastScannerMetadataPoll = DateTime.fromMillisecondsSinceEpoch(0);
   }
 
   void setUiBusy(bool busy, {int holdMsAfterRelease = 0}) {
@@ -135,103 +153,57 @@ class SystemMediaBridgeService {
     } else if (busy) {
       _uiBusyHoldUntil = DateTime.fromMillisecondsSinceEpoch(0);
     }
-    if (!busy && _lastEmittedInfo != null) {
+    if (!busy && _lastEmittedInfo != null && _uiVisible) {
       _mediaUpdateController.add(_lastEmittedInfo!);
       _lastUiEmitAt = DateTime.now();
     }
   }
 
+  bool get _uiCanEmit =>
+      _uiVisible && !_uiBusy && !DateTime.now().isBefore(_uiBusyHoldUntil);
+
+  void _onNativeMediaChanged() {
+    _mediaEventDebounce?.cancel();
+    _mediaEventDebounce = Timer(const Duration(milliseconds: 120), () {
+      unawaited(_metadataTick());
+    });
+  }
+
   void _startPolling() {
-    if (!_bridgeActive) return;
-    _stopPolling();
+    _metadataTimer?.cancel();
+    _priorityTimer?.cancel();
 
-    // ── Priority Timer: Posisi + Lirik + UI (250ms) ──────────────────
-    _priorityTimer = Timer.periodic(const Duration(milliseconds: 160), (
-      _,
-    ) async {
-      if (!_bridgeActive) return;
-
-      final effectiveUiBusy = _uiBusy || DateTime.now().isBefore(_uiBusyHoldUntil);
-      if (effectiveUiBusy) return;
-
-      if (_scannerModeActive && _bleService.currentStatus != BleStatus.connected) {
-        final now = DateTime.now();
-        if (now.difference(_lastScannerPriorityPoll).inMilliseconds < 280) {
-          return;
-        }
-        _lastScannerPriorityPoll = now;
-      }
-
+    // ── Priority Timer: posisi + lirik (+ UI) ──────────────────────────
+    _priorityTimer = Timer.periodic(const Duration(milliseconds: 160), (_) async {
+      // Tidak ada yang perlu dikirim/ditampilkan -> hemat baterai.
+      if (!_connected && !_uiCanEmit) return;
+      if (_scannerModeActive && !_connected) return;
       if (_priorityBusy) return;
       _priorityBusy = true;
       try {
         final info = await FlutterMediaController.getCurrentMediaInfo();
-        
-        // Deteksi secara instan kalau status play/pause berubah 
+        _latest = info;
+        _emitUi(info);
+
+        // Lagu berganti -> proses metadata seketika (judul, art, lirik).
+        if (info.track != _currentTitle || info.artist != _currentArtist) {
+          await _enqueueMetadata(info);
+          return;
+        }
+        if (!_connected) return;
+
         if (_isPlaying != info.isPlaying) {
           _isPlaying = info.isPlaying;
-          if (_bleService.currentStatus == BleStatus.connected) {
-            unawaited(_bleService.sendStatus(_isPlaying));
-          }
+          unawaited(_bleService.sendStatus(_isPlaying));
         }
 
         final newPos = info.position < 0 ? 0 : info.position;
-
-        // Selalu update State UI paling cepat disini jika ada perubahan detik/lagu
-        final changed = _lastEmittedInfo == null ||
-            _lastEmittedInfo!.track != info.track ||
-            _lastEmittedInfo!.artist != info.artist ||
-            _lastEmittedInfo!.isPlaying != info.isPlaying ||
-            _lastEmittedInfo!.position != info.position ||
-            _lastEmittedInfo!.duration != info.duration;
-        if (changed) {
-          final majorChanged = _lastEmittedInfo == null ||
-              _lastEmittedInfo!.track != info.track ||
-              _lastEmittedInfo!.artist != info.artist ||
-              _lastEmittedInfo!.isPlaying != info.isPlaying ||
-              _lastEmittedInfo!.duration != info.duration;
-
-          final now = DateTime.now();
-          final uiIntervalMs = now.difference(_lastUiEmitAt).inMilliseconds;
-              final canEmit =
-                !effectiveUiBusy && (majorChanged || uiIntervalMs >= 420);
-
-          if (canEmit) {
-            _mediaUpdateController.add(info);
-            _lastUiEmitAt = now;
-          }
-
-          _lastEmittedInfo = info;
-        }
-
-        // Cepat tanggap jika lagu berganti: bersihkan lirik lama seketika!
-        if (info.track != _currentTitle || info.artist != _currentArtist) {
-          _lyricsService.clear();
-          _lyricsCooldownUntilMs = 0;
-          if (_bleService.currentStatus == BleStatus.connected) {
-            unawaited(_bleService.sendLyrics("", "", ""));
-          }
-          // Panggil fungsi sinkronisasi info secara instan (tidak usah tunggu timer lambat)
-          unawaited(_handleMetadataUpdate(info));
-          return; // Hentikan iterasi ini agar tidak menimpa dengan lirik lama
-        }
-
-        // Hentikan fungsi jika ble tidak konek
-        if (_bleService.currentStatus != BleStatus.connected) return;
-
-        if (!_isPlaying && newPos == _currentPosition) {
-          return; // tidak perlu update ke ESP saat pause jika posisi tidak berubah
-        }
+        if (!_isPlaying && newPos == _currentPosition) return;
 
         var sentLyricsThisTick = false;
-
-        // Sync lirik selalu jalan menggunakan perkiraan posisi yg sekarang di info.position
-        if (_lyricsService.hasLyrics &&
-            DateTime.now().millisecondsSinceEpoch >= _lyricsCooldownUntilMs) {
-          // Cari perkiraan posisi milidetik aktualnya
+        if (_lyricsService.hasLyrics) {
           final msActualPosition = FlutterMediaController.getEstimatedPositionMs();
-          final lineChanged = _lyricsService.updatePosition(msActualPosition);
-          if (lineChanged) {
+          if (_lyricsService.updatePosition(msActualPosition)) {
             sentLyricsThisTick = true;
             unawaited(_bleService.sendLyrics(
               _lyricsService.prevLine,
@@ -241,7 +213,6 @@ class SystemMediaBridgeService {
           }
         }
 
-        // Posisi berubah (dalam hitungan detik bulat) -> kirim ESP
         if (!sentLyricsThisTick && newPos != _currentPosition) {
           _currentPosition = newPos;
           unawaited(_bleService.sendPosition(_currentPosition));
@@ -252,222 +223,225 @@ class SystemMediaBridgeService {
       }
     });
 
-    // ── Metadata Timer: Title/Artist/Status (2000ms) ─────────────
-    // Lebih jarang karena hanya butuh mengecek metadata/izin yang berat
-    _metadataTimer = Timer.periodic(const Duration(milliseconds: 2000), (
-      timer,
-    ) async {
-      if (!_bridgeActive) return;
-      final effectiveUiBusy = _uiBusy || DateTime.now().isBefore(_uiBusyHoldUntil);
-      if (effectiveUiBusy) return;
-      if (_scannerModeActive && _bleService.currentStatus != BleStatus.connected) {
-        final now = DateTime.now();
-        if (now.difference(_lastScannerMetadataPoll).inMilliseconds < 3200) {
-          return;
+    // ── Metadata Timer: cadangan jika event native terlewat ────────────
+    _metadataTimer = Timer.periodic(const Duration(milliseconds: 2000), (_) {
+      unawaited(_metadataTick());
+    });
+  }
+
+  Future<void> _metadataTick() async {
+    try {
+      _hasPermission = await FlutterMediaController.isPermissionGranted();
+      if (!_hasPermission) return;
+      final info = await FlutterMediaController.getCurrentMediaInfo();
+      _latest = info;
+      _emitUi(info);
+      await _enqueueMetadata(info);
+    } catch (_) {}
+  }
+
+  void _emitUi(MediaInfo info) {
+    final changed = _lastEmittedInfo == null ||
+        _lastEmittedInfo!.track != info.track ||
+        _lastEmittedInfo!.artist != info.artist ||
+        _lastEmittedInfo!.isPlaying != info.isPlaying ||
+        _lastEmittedInfo!.position != info.position ||
+        _lastEmittedInfo!.duration != info.duration ||
+        _lastEmittedInfo!.artKey != info.artKey;
+    if (!changed) return;
+    final majorChanged = _lastEmittedInfo == null ||
+        _lastEmittedInfo!.track != info.track ||
+        _lastEmittedInfo!.artist != info.artist ||
+        _lastEmittedInfo!.isPlaying != info.isPlaying ||
+        _lastEmittedInfo!.duration != info.duration ||
+        _lastEmittedInfo!.artKey != info.artKey;
+    final now = DateTime.now();
+    if (_uiCanEmit && (majorChanged || now.difference(_lastUiEmitAt).inMilliseconds >= 420)) {
+      _mediaUpdateController.add(info);
+      _lastUiEmitAt = now;
+      _lastEmittedInfo = info;
+    } else if (!_uiVisible) {
+      _lastEmittedInfo = info;
+    }
+  }
+
+  /// Proses metadata satu per satu (event native, polling & timer tidak saling balapan).
+  Future<void> _enqueueMetadata(MediaInfo info) {
+    _metaChain = _metaChain.then((_) => _handleMetadataUpdate(info)).catchError((_) {});
+    return _metaChain;
+  }
+
+  Future<void> syncState() async {
+    if (!_connected) return;
+    await _bleService.sendSongInfo(_currentTitle, _currentArtist, _currentDuration);
+    await _bleService.sendPosition(_currentPosition);
+    await _bleService.sendStatus(_isPlaying);
+  }
+
+  Future<void> _handleMetadataUpdate(MediaInfo info) async {
+    final songChanged = info.track != _currentTitle || info.artist != _currentArtist;
+
+    if (songChanged) {
+      _currentTitle = info.track;
+      _currentArtist = info.artist;
+      _currentDuration = info.duration > 0 ? info.duration : 0;
+      _currentPosition = info.position < 0 ? 0 : info.position;
+      if (kDebugMode) print('Song: ${info.track} | artist: ${info.artist}');
+      _resetLyricsForCurrentSong();
+      if (_connected) {
+        await _bleService.sendSongInfo(_currentTitle, _currentArtist, _currentDuration);
+      }
+    } else if (info.duration > 0 && info.duration != _currentDuration) {
+      _currentDuration = info.duration;
+      if (_connected) await _bleService.sendDuration(_currentDuration);
+    }
+
+    if (info.isPlaying != _isPlaying) {
+      _isPlaying = info.isPlaying;
+      if (_connected) await _bleService.sendStatus(_isPlaying);
+    }
+
+    _maybeSendArt(info);
+    _ensureLyrics(info);
+  }
+
+  // ── Album art ────────────────────────────────────────────────────────────
+  /// Kirim art jika (lagu, art) belum diterima ESP. Dipanggil berkala, jadi art yang
+  /// datang terlambat (Spotify sering mengirim judul dulu, gambar belakangan) tetap
+  /// terkirim, dan transfer yang gagal dicoba lagi otomatis.
+  void _maybeSendArt(MediaInfo info) {
+    if (!_connected || info.artKey.isEmpty) return;
+    if (info.track != _currentTitle || info.artist != _currentArtist) return;
+    final want = '${info.track}|${info.artist}|${info.artKey}';
+    if (want == _artSentKey || want == _artPendingKey) return;
+    if (want == _artFailedKey && _nowMs < _artRetryAtMs) return;
+
+    _artPendingKey = want;
+    final gen = ++_artGen;
+    unawaited(() async {
+      final bytes = await FlutterMediaController.getAlbumArt565(info.artKey);
+      if (gen != _artGen) return;
+      if (bytes == null || bytes.length != 240 * 240 * 2) {
+        _artPendingKey = '';
+        return;
+      }
+      if (kDebugMode) print('BLE Art: kirim art untuk "${info.track}"');
+      final ok = await _bleService.sendAlbumArt(bytes, isCancelled: () => gen != _artGen);
+      if (gen != _artGen) return; // sudah digantikan permintaan yang lebih baru
+      _artPendingKey = '';
+      if (ok) {
+        _artSentKey = want;
+        _artFailCount = 0;
+      } else {
+        _artFailCount++;
+        _artFailedKey = want;
+        _artRetryAtMs = _nowMs + math.min(30000, 2000 << math.min(_artFailCount, 4));
+      }
+    }());
+  }
+
+  // ── Lirik ────────────────────────────────────────────────────────────────
+  void _resetLyricsForCurrentSong() {
+    _lyricsSongKey = LyricsService.keyFor(_currentTitle, _currentArtist);
+    _lyricsService.clear();
+    _lyricsAttempts = 0;
+    _lyricsRetryAtMs = 0;
+    _lyricsNotFound = false;
+    _lyricsTriedWithDuration = false;
+    _songChangedAtMs = _nowMs;
+    _lyricsMsgClear?.cancel();
+    if (_connected) unawaited(_bleService.sendLyrics('', '', ''));
+  }
+
+  bool _isPlaceholderTrack(String t) =>
+      t.isEmpty || t == 'No track playing' || t == 'No permission' || t == 'Unknown Track';
+
+  void _ensureLyrics(MediaInfo info) {
+    if (_isPlaceholderTrack(info.track)) return;
+    final key = LyricsService.keyFor(info.track, info.artist);
+    if (key != _lyricsSongKey) return;
+    if (_lyricsService.hasLyrics || _lyricsInFlightKey == key) return;
+    if (_lyricsNotFound) {
+      // Sekali lagi jika pencarian sebelumnya belum memakai durasi lagu.
+      if (!(info.duration > 0 && !_lyricsTriedWithDuration)) return;
+    }
+    if (_nowMs < _lyricsRetryAtMs) return;
+
+    final durationSec = info.duration > 0 ? info.duration : null;
+    // Durasi lagu sering menyusul sesaat setelah judul. Tanpa durasi pencarian bisa
+    // salah "tidak ketemu" lalu ketemu belakangan -> tunggu durasi maks. 2,5 dtk dulu.
+    if (durationSec == null && _lyricsAttempts == 0) {
+      final waited = _nowMs - _songChangedAtMs;
+      if (waited < 2500) {
+        if (_connected) unawaited(_bleService.sendLyrics('', '...', ''));
+        _lyricsWaitTimer?.cancel();
+        _lyricsWaitTimer = Timer(Duration(milliseconds: 2600 - waited), () {
+          unawaited(_metadataTick());
+        });
+        return;
+      }
+    }
+
+    _lyricsInFlightKey = key;
+    if (durationSec != null) _lyricsTriedWithDuration = true;
+    if (_lyricsAttempts == 0 && _connected) {
+      unawaited(_bleService.sendLyrics('', '...', ''));
+    }
+
+    _lyricsService.lookup(info.track, info.artist, durationSec: durationSec).then((res) async {
+      if (_lyricsInFlightKey == key) _lyricsInFlightKey = '';
+      if (key != _lyricsSongKey) return; // lagu sudah ganti -> abaikan hasil lama
+      _lyricsAttempts++;
+
+      if (res.found) {
+        _lyricsNotFound = false;
+        _lyricsMsgClear?.cancel();
+        _lyricsService.setLines(res.lines!);
+        _lyricsService.updatePosition(FlutterMediaController.getEstimatedPositionMs());
+        if (kDebugMode) print('[Lyrics] ketemu ${res.lines!.length} baris untuk "${info.track}"');
+        if (_connected) {
+          await _bleService.sendLyrics(
+            _lyricsService.prevLine,
+            _lyricsService.activeLine,
+            _lyricsService.nextLine,
+          );
         }
-        _lastScannerMetadataPoll = now;
+        return;
       }
 
-      if (_metadataBusy) return;
-      _metadataBusy = true;
-      try {
-        final info = await FlutterMediaController.getCurrentMediaInfo();
-        _permissionErrorCount = 0;
-        if (!_hasPermission) _hasPermission = true;
-
-        _currentPosition = info.position < 0 ? 0 : info.position;
-        if (info.duration > 0) {
-          _currentDuration = info.duration;
+      if (res.networkError) {
+        // Internet gagal: lepas ikatan ke Wi-Fi ESP yang tertinggal, lalu coba lagi bertahap.
+        await _releaseStaleWifiBinding();
+        _lyricsRetryAtMs = _nowMs + math.min(60000, 5000 * (1 << math.min(_lyricsAttempts - 1, 4)));
+        if (_lyricsAttempts == 1 && _connected) {
+          _showLyricsMessage(key, 'No Internet');
         }
+        return;
+      }
 
-        await _handleMetadataUpdate(info);
-      } catch (e) {
-        if (e.toString().contains('SecurityException') ||
-            e.toString().contains('permission')) {
-          _permissionErrorCount++;
-          if (_permissionErrorCount >= 2) _hasPermission = false;
-        }
-      } finally {
-        _metadataBusy = false;
+      _lyricsNotFound = true;
+      if (_connected) _showLyricsMessage(key, 'Lyric Not Found');
+    });
+  }
+
+  void _showLyricsMessage(String key, String msg) {
+    unawaited(_bleService.sendLyrics('', msg, ''));
+    _lyricsMsgClear?.cancel();
+    _lyricsMsgClear = Timer(const Duration(seconds: 10), () {
+      if (key == _lyricsSongKey && !_lyricsService.hasLyrics && _connected) {
+        unawaited(_bleService.sendLyrics('', '', ''));
       }
     });
   }
 
-  Future<void> syncState() async {
-    if (_bleService.currentStatus == BleStatus.connected) {
-      await _bleService.sendSongInfo(
-        _currentTitle,
-        _currentArtist,
-        _currentDuration,
-      );
-      await _bleService.sendPosition(_currentPosition);
-      await _bleService.sendStatus(_isPlaying);
-    }
-  }
-
-  /// Proses perubahan metadata (title, artist, status) — dipanggil tiap 2 detik
-  Future<void> _handleMetadataUpdate(MediaInfo info) async {
-    final songChanged =
-        info.track != _currentTitle || info.artist != _currentArtist;
-    final statusChanged = info.isPlaying != _isPlaying;
-    final durationChanged = info.duration > 0 && info.duration != _currentDuration;
-    
-    // Apakah kita butuh fetch lirik karena sebelumnya gagal dan cooldown sudah selesai?
-    final lyricsKey = '${info.track.trim().toLowerCase()}|${info.artist.trim().toLowerCase()}';
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final needsRetry = !_lyricsService.hasLyrics && 
-                       _lyricsCooldownUntilMs > 0 && 
-                       nowMs > _lyricsCooldownUntilMs &&
-                       (_lastLyricsKey.isEmpty || lyricsKey == _lastLyricsKey);
-
-    if (songChanged || durationChanged || needsRetry) {
-      _currentTitle = info.track;
-      _currentArtist = info.artist;
-      _currentDuration = info.duration > 0 ? info.duration : _currentDuration;
-      _currentPosition = info.position < 0 ? 0 : info.position;
-      if (kDebugMode) print('Song: ${info.track} | artist: ${info.artist}');
-
-      if (_bleService.currentStatus == BleStatus.connected && (songChanged || durationChanged)) {
-        await _bleService.sendSongInfo(
-          _currentTitle,
-          _currentArtist,
-          _currentDuration,
-        );
+  Future<void> _releaseStaleWifiBinding() async {
+    if (NetworkBindingService.transferInProgress) return;
+    try {
+      if (await NetworkBindingService.isWifiBound()) {
+        if (kDebugMode) print('[Lyrics] proses masih terikat ke Wi-Fi ESP -> dilepas');
+        await NetworkBindingService.unbindProcess();
       }
-
-      // Fetch lirik baru atau retry
-
-      if (_currentTitle.isNotEmpty && _currentArtist.isNotEmpty) {
-        final lyricsKey =
-            '${_currentTitle.trim().toLowerCase()}|${_currentArtist.trim().toLowerCase()}';
-            
-        final nowMs = DateTime.now().millisecondsSinceEpoch;
-        final canFetch = lyricsKey != _lastLyricsKey && nowMs > _lyricsCooldownUntilMs;
-        
-        if (canFetch) {
-          _lastLyricsKey = lyricsKey;
-          _lyricsService.clear();
-          if (_bleService.currentStatus == BleStatus.connected) {
-            _bleService.sendLyrics("", "...", ""); // Loading indicator
-          }
-          _lastLyricsDurationMs = info.duration > 0 ? info.duration : 0;
-          
-          // Me-passing durasi asli dari Kotlin ke API Lrclib karena Lrclib butuh durasi untuk pencarian yang sangat 100% akurat
-          final durasiMilliseconds = info.duration;
-
-          _lyricsService.fetchLyrics(_currentTitle, _currentArtist, durationMs: durasiMilliseconds).then((found) {
-            // CEGAH BALAPAN DATA (RACE CONDITION):
-            // Jika saat request lirik ini selesai, ternyata lagu di HP sudah ganti lagi, abaikan hasilnya!
-            final currentKeyCheck = '${_currentTitle.trim().toLowerCase()}|${_currentArtist.trim().toLowerCase()}';
-            if (currentKeyCheck != lyricsKey) return; 
-
-            if (kDebugMode) print('[Lyrics] found=$found for "$_currentTitle"');
-            if (_bleService.currentStatus == BleStatus.connected) {
-              if (found) {
-                _lyricsCooldownUntilMs = 0;
-                final msActualPosition = FlutterMediaController.getEstimatedPositionMs();
-                _lyricsService.updatePosition(msActualPosition);
-                _bleService.sendLyrics(
-                  _lyricsService.prevLine,
-                  _lyricsService.activeLine,
-                  _lyricsService.nextLine,
-                );
-              } else {
-                // JIKA GAGAL: Beri cooldown 5 detik, lalu reset _lastLyricsKey agar mau MENCOBA LAGI otomatis
-                _lyricsCooldownUntilMs = DateTime.now().millisecondsSinceEpoch + 5000;
-                _lastLyricsKey = ''; // Kosongkan agar bisa coba lagi nanti
-                
-                // Cek apakah error karena internet atau benar-benar lirik tidak ada
-                final isNetworkError = _lyricsService.lastError != null && _lyricsService.lastError!.contains('Failed host lookup');
-                final errorMessage = isNetworkError ? "No Internet/DNS Error" : "Lyric Not Found";
-                
-                // Beritahu ESP jika lirik benar-benar tidak ditemukan / gagal diambil
-                _bleService.sendLyrics("", errorMessage, "");
-                
-                // Hapus tulisan error setelah tampil 10 detik
-                Future.delayed(const Duration(seconds: 10), () {
-                  // Pastikan lagu yang diputar di timer ini masih sama dengan lagu saat not found tadi
-                  final currentKeyCheck = '${_currentTitle.trim().toLowerCase()}|${_currentArtist.trim().toLowerCase()}';
-                  if (_bleService.currentStatus == BleStatus.connected && currentKeyCheck == lyricsKey) {
-                    _bleService.sendLyrics("", "", "");
-                  }
-                });
-              }
-            } else {
-              // Jika putus koneksi saat mencari, ijinkan cari lagi nanti
-              if (!found) {
-                _lastLyricsKey = '';
-                _lyricsCooldownUntilMs = DateTime.now().millisecondsSinceEpoch + 5000;
-              }
-            }
-          });
-        }
-      }
-    } else if (info.duration != _currentDuration && info.duration > 0) {
-      _currentDuration = info.duration;
-      // Jika durasi baru tersedia dan lirik belum ketemu, coba sekali lagi dengan durasi valid.
-      // Juga retry jika durasi sebelumnya berbeda signifikan (>2 detik) — bisa jadi search pertama gagal karena durasi salah.
-      final durationDiffMs = (_lastLyricsDurationMs - info.duration).abs();
-      final shouldRetryLyrics = !_lyricsService.hasLyrics && 
-          (_lastLyricsDurationMs <= 0 || durationDiffMs > 2000);
-      if (shouldRetryLyrics) {
-        _lastLyricsDurationMs = info.duration;
-        _lyricsService.fetchLyrics(
-          _currentTitle,
-          _currentArtist,
-          durationMs: _lastLyricsDurationMs,
-        ).then((found) {
-          final currentKeyCheck =
-              '${_currentTitle.trim().toLowerCase()}|${_currentArtist.trim().toLowerCase()}';
-          if (currentKeyCheck != _lastLyricsKey) return;
-
-          if (kDebugMode) {
-            print('[Lyrics] retry-with-duration found=$found for "$_currentTitle"');
-          }
-          if (_bleService.currentStatus == BleStatus.connected) {
-            if (found) {
-              final msActualPosition = FlutterMediaController.getEstimatedPositionMs();
-              _lyricsService.updatePosition(msActualPosition);
-              _bleService.sendLyrics(
-                _lyricsService.prevLine,
-                _lyricsService.activeLine,
-                _lyricsService.nextLine,
-              );
-            } else {
-              // GAGAL DI RETRY DURASI: Beri cooldown 5 detik, reset key agar bisa coba lagi
-              _lyricsCooldownUntilMs = DateTime.now().millisecondsSinceEpoch + 5000;
-              _lastLyricsKey = '';
-              
-              final isNetworkError = _lyricsService.lastError != null && _lyricsService.lastError!.contains('Failed host lookup');
-              final errorMessage = isNetworkError ? "No Internet/DNS Error" : "Lyric Not Found";
-              
-              _bleService.sendLyrics("", errorMessage, "");
-              Future.delayed(const Duration(seconds: 10), () {
-                final currentKeyCheck = '${_currentTitle.trim().toLowerCase()}|${_currentArtist.trim().toLowerCase()}';
-                if (_bleService.currentStatus == BleStatus.connected && currentKeyCheck == _lastLyricsKey) {
-                  _bleService.sendLyrics("", "", "");
-                }
-              });
-            }
-          } else {
-            if (!found) {
-              _lastLyricsKey = '';
-              _lyricsCooldownUntilMs = DateTime.now().millisecondsSinceEpoch + 5000;
-            }
-          }
-        });
-      }
-      if (_bleService.currentStatus == BleStatus.connected) {
-        await _bleService.sendDuration(_currentDuration);
-      }
-    }
-
-    if (statusChanged) {
-      _isPlaying = info.isPlaying;
-      if (_bleService.currentStatus == BleStatus.connected) {
-        await _bleService.sendStatus(_isPlaying);
-      }
-    }
+    } catch (_) {}
   }
 
   void _handleEspCommand(int command) {
@@ -490,21 +464,14 @@ class SystemMediaBridgeService {
   void skipPrev() => FlutterMediaController.previousTrack();
 
   Future<void> seekTo(int positionSeconds) async {
-    // Panggil MethodChannel langsung ke MediaController native
     const channel = MethodChannel('flutter_media_controller');
     await channel.invokeMethod('seekTo', {'position': positionSeconds * 1000});
-    
-    // Perbarui state internal
     _currentPosition = positionSeconds;
-    
-    // Sinkronisasi secara manual ke Bluetooth setelah digeser
-    if (_bleService.currentStatus == BleStatus.connected) {
+
+    if (_connected) {
       await _bleService.sendPosition(positionSeconds);
-      
-      // Update juga lirik biar langsung sinkron tanpa nunggu timer
       if (_lyricsService.hasLyrics) {
-        final lineChanged = _lyricsService.updatePosition(positionSeconds * 1000);
-        if (lineChanged) {
+        if (_lyricsService.updatePosition(positionSeconds * 1000)) {
           unawaited(_bleService.sendLyrics(
             _lyricsService.prevLine,
             _lyricsService.activeLine,
@@ -517,14 +484,17 @@ class SystemMediaBridgeService {
 
   /// Send position to ESP32 only (no media seek) — used during drag
   Future<void> sendPositionToEsp(int positionSeconds) async {
-    if (_bleService.currentStatus == BleStatus.connected) {
-      await _bleService.sendPosition(positionSeconds);
-    }
+    if (_connected) await _bleService.sendPosition(positionSeconds);
   }
 
   void dispose() {
-    _stopPolling();
+    _metadataTimer?.cancel();
+    _priorityTimer?.cancel();
+    _mediaEventDebounce?.cancel();
+    _lyricsMsgClear?.cancel();
+    _lyricsWaitTimer?.cancel();
     _bleStatusSub?.cancel();
+    _controlSub?.cancel();
     _mediaUpdateController.close();
   }
 }

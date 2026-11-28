@@ -1,10 +1,12 @@
-﻿
+﻿import 'dart:typed_data';
+
 import 'package:flutter/services.dart';
 
 class MediaInfo {
   final String track;
   final String artist;
-  final String thumbnailUrl;
+  final String thumbnailUrl; // base64 JPEG untuk tampilan di aplikasi
+  final String artKey; // CRC32 album art (kosong = belum ada art untuk lagu ini)
   final bool isPlaying;
   final int position;
   final int duration;
@@ -16,6 +18,7 @@ class MediaInfo {
     required this.isPlaying,
     required this.position,
     required this.duration,
+    this.artKey = '',
   });
 }
 
@@ -27,8 +30,20 @@ class FlutterMediaController {
   static int _estimatedDuration = 0;
   static DateTime? _lastPollAt;
 
+  // Thumbnail (base64) hanya diambil ulang saat art berubah, bukan tiap polling.
+  static String _thumbKey = '';
+  static String _thumbB64 = '';
+
   /// Expose estimasi milidetik untuk sinkronisasi lirik yang presisi
   static int getEstimatedPositionMs() => _estimatedPosition;
+
+  /// Dipanggil native setiap metadata / status pemutaran berubah.
+  static void setMediaChangedHandler(void Function() onChanged) {
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'onMediaChanged') onChanged();
+      return null;
+    });
+  }
 
   static Future<void> requestPermissions() async {
     await _channel.invokeMethod('requestPermissions');
@@ -44,6 +59,16 @@ class FlutterMediaController {
       // Fall through
     }
     return false;
+  }
+
+  /// Album art 240x240 RGB565 (115.200 byte) siap kirim ke ESP32, diproses di native.
+  /// null jika [key] sudah tidak sesuai art yang sedang diputar.
+  static Future<Uint8List?> getAlbumArt565(String key) async {
+    try {
+      return await _channel.invokeMethod<Uint8List>('getAlbumArt565', {'key': key});
+    } catch (_) {
+      return null;
+    }
   }
 
   static Future<MediaInfo> getCurrentMediaInfo() async {
@@ -69,26 +94,34 @@ class FlutterMediaController {
     final isPlaying = raw?['isPlaying'] == true;
     final track = raw?['track']?.toString() ?? 'No track playing';
     final artist = raw?['artist']?.toString() ?? 'Unknown artist';
-    final thumbnailUrl = raw?['thumbnailUrl']?.toString() ?? '';
+    final artKey = raw?['thumbnailKey']?.toString() ?? '';
+
+    if (artKey != _thumbKey) {
+      _thumbKey = artKey;
+      _thumbB64 = '';
+      if (artKey.isNotEmpty) {
+        try {
+          _thumbB64 = await _channel.invokeMethod<String>('getThumbnail', {'key': artKey}) ?? '';
+        } catch (_) {}
+      }
+    }
 
     final now = DateTime.now();
     if (_lastPollAt != null && isPlaying) {
       final elapsedMs = now.difference(_lastPollAt!).inMilliseconds;
-      // Tingkatkan akurasi estimasi per-milidetik, bukan dibulatkan ke lantai (floor) detik.
       if (elapsedMs > 0) {
-        _estimatedPosition += elapsedMs; 
+        _estimatedPosition += elapsedMs;
       }
     }
     _lastPollAt = now;
 
-    final parsedPositionMs = raw?['positionMs'] as int? ?? 
-                             raw?['position_millis'] as int?;
-    
+    final parsedPositionMs = (raw?['positionMs'] as num?)?.toInt() ??
+                             (raw?['position_millis'] as num?)?.toInt();
+
     final parsedPositionSec = _parseSeconds(raw?['position']);
 
     // Utamakan milidetik jika ada untuk mendapatkan hasil presisi slider/lirik
     if (parsedPositionMs != null && parsedPositionMs > 0) {
-      // Sinkronkan selalu dengan kalkulasi real-time dari native (Kotlin)
       // toleransi kecil (250ms) agar timer lokal tidak berkelahi dengan timer Kotlin
       if ((_estimatedPosition - parsedPositionMs).abs() > 250) {
         _estimatedPosition = parsedPositionMs;
@@ -114,7 +147,8 @@ class FlutterMediaController {
     return MediaInfo(
       track: track,
       artist: artist,
-      thumbnailUrl: thumbnailUrl,
+      thumbnailUrl: artKey.isEmpty ? '' : _thumbB64,
+      artKey: artKey,
       isPlaying: isPlaying,
       position: _estimatedPosition < 0 ? 0 : (_estimatedPosition / 1000).round(),
       duration: _estimatedDuration < 0 ? 0 : _estimatedDuration,
@@ -146,4 +180,3 @@ class FlutterMediaController {
     return (ms / 1000).round();
   }
 }
-

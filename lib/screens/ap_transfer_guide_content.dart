@@ -10,6 +10,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'dart:async';
 import '../services/esp_ap_transfer_service.dart';
+import '../services/network_binding_service.dart';
 import '../esp_bridge/services/ble_service.dart';
 import '../widgets/app_toast.dart';
 import 'package:provider/provider.dart';
@@ -49,39 +50,44 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
   bool _isConnected = false;
   bool _hasFetchedListOnce = false;
   bool _obscurePassword = true;
+  bool _isWifiConnected = false;
 
   @override
   void initState() {
     super.initState();
+    NetworkBindingService.transferInProgress = true;
     _prepareInitialDirectory();
     _bleSub = BleService().statusStream.listen((status) {
       if (mounted) {
-        final wasConnected = _isConnected;
-        setState(() {
-          _isConnected = (status == BleStatus.connected);
-        });
-        if (status == BleStatus.connected && !wasConnected) {
-          _refreshAll(showToast: false);
-        }
+        setState(() {});
       }
     });
-    _isConnected = (BleService().currentStatus == BleStatus.connected);
-    if (_isConnected) {
-      _refreshAll(showToast: false);
-    } else {
-      BleService().scanAndConnect();
+    _autoConnectWifiAndRefresh();
+  }
+
+  Future<void> _autoConnectWifiAndRefresh() async {
+    try {
+      await NetworkBindingService.bindProcessToWifi(ssid: 'Ganci-AP', passphrase: '12345678');
+    } catch (_) {}
+    if (mounted) {
+      await _refreshAll(showToast: false);
     }
   }
 
   @override
   void dispose() {
+    // Lepas ikatan proses ke Wi-Fi ESP (tanpa internet) saat keluar dari halaman transfer,
+    // supaya fitur lain (mis. pencarian lirik) bisa memakai internet lagi.
+    NetworkBindingService.transferInProgress = false;
+    NetworkBindingService.unbindProcess();
     _bleSub?.cancel();
     _targetDirCtrl.dispose();
     super.dispose();
   }
 
   void _toast(String message, {bool isError = false}) {
-    AppToast.show(context, message, isError: isError);
+    // Popup selalu sesuai tema (tidak warna merah) sesuai request user
+    AppToast.show(context, message, isError: false);
   }
 
   Future<void> _prepareInitialDirectory() async {
@@ -112,10 +118,26 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
   Future<bool> _refreshStatus({bool showToast = true}) async {
     setState(() => _loadingStatus = true);
     try {
+      // 1. Cek via Wi-Fi HTTP terlebih dahulu (Super Cepat)
+      try {
+        final apService = EspApTransferService();
+        final status = await apService.getStatus('http://192.168.4.1').timeout(const Duration(seconds: 3));
+        if (mounted) {
+          setState(() {
+            _status = status;
+            _isConnected = true;
+            _isWifiConnected = true;
+          });
+          if (showToast) _toast('Wi-Fi Ganci-AP Terhubung!');
+          return true;
+        }
+      } catch (_) {
+        _isWifiConnected = false;
+      }
+
+      // 2. Jika Wi-Fi belum tersambung, coba via BLE jika aktif
       final ble = BleService();
-      // Only check current status - do NOT call ensureConnectedAndReady here
       if (ble.currentStatus == BleStatus.connected) {
-        // Try to get sysInfo but don't fail if it's unavailable
         final sysJson = await ble.fetchSysInfo();
         if (sysJson != null && mounted) {
           setState(() {
@@ -125,15 +147,13 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
           if (showToast) _toast('Status BLE OK');
           return true;
         }
-        // SysInfo unavailable but BLE IS connected - still mark as connected
-        if (mounted) {
-          setState(() => _isConnected = true);
-        }
-        if (showToast) _toast('BLE Terhubung (stats tidak tersedia)');
+        if (mounted) setState(() => _isConnected = true);
+        if (showToast) _toast('BLE Terhubung');
         return true;
       }
+
       if (mounted) setState(() => _isConnected = false);
-      if (showToast) _toast('BLE tidak terhubung', isError: true);
+      if (showToast) _toast('Belum terhubung ke Wi-Fi Ganci-AP', isError: true);
       return false;
     } catch (e) {
       if (showToast) {
@@ -148,21 +168,40 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
   Future<bool> _refreshList({bool showToast = true}) async {
     setState(() => _loadingList = true);
     try {
+      // 1. Coba via Wi-Fi HTTP terlebih dahulu
+      try {
+        final apService = EspApTransferService();
+        final list = await apService.listFiles('http://192.168.4.1').timeout(const Duration(seconds: 3));
+        if (mounted) {
+          setState(() {
+            _entries = list;
+            _hasFetchedListOnce = true;
+            _isConnected = true;
+            _isWifiConnected = true;
+          });
+          if (showToast) _toast('Daftar file diperbarui via Wi-Fi');
+          return true;
+        }
+      } catch (_) {
+        // Fallback
+      }
+
+      // 2. Fallback via BLE jika aktif
       final ble = BleService();
       if (ble.currentStatus == BleStatus.connected) {
+        final bleList = await ble.listFiles();
         if (mounted) {
-          final bleList = await ble.listFiles();
           setState(() {
             _entries = bleList;
             _hasFetchedListOnce = true;
             _isConnected = true;
           });
         }
-        if (showToast) _toast('Daftar file diperbarui');
+        if (showToast) _toast('Daftar file diperbarui via BLE');
         return true;
       }
+
       if (mounted) setState(() => _isConnected = false);
-      if (showToast) _toast('BLE tidak terhubung', isError: true);
       return false;
     } catch (e) {
       if (showToast) {
@@ -175,20 +214,14 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
   }
 
   Future<void> _refreshAll({bool showToast = true}) async {
-    final ble = BleService();
-    // If not connected, try to connect once
-    if (ble.currentStatus != BleStatus.connected) {
-      await ble.scanAndConnect();
-    }
     final statusOk = await _refreshStatus(showToast: false);
     if (statusOk) {
-      if (mounted) setState(() => _isConnected = true);
+      await _refreshList(showToast: false);
       if (showToast) {
-        _toast('Terhubung via BLE');
+        _toast(_isWifiConnected ? 'Wi-Fi Terhubung (Siap Transfer)' : 'BLE Terhubung');
       }
     } else {
-      if (mounted) setState(() => _isConnected = false);
-      if (showToast) _toast('Gagal koneksi BLE ESP32', isError: true);
+      if (showToast) _toast('Hubungkan ke Wi-Fi Ganci-AP untuk transfer cepat', isError: true);
     }
   }
 
@@ -720,8 +753,74 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
       }
       double totalMb = totalBytes / (1024 * 1024);
       if (totalMb > _status!.fsFreeMb) {
-        _toast('Gagal: Butuh ${totalMb.toStringAsFixed(1)}MB, sisa memori ESP32 hanya ${_status!.fsFreeMb.toStringAsFixed(1)}MB', isError: true);
+        _toast('Gagal: Butuh ${totalMb.toStringAsFixed(1)}MB, sisa memori ESP32 hanya ${_status!.fsFreeMb.toStringAsFixed(1)}MB');
         return;
+      }
+    }
+
+    // Cek apakah ada nama file yang sama dengan yang sudah ada di ESP32
+    if (_entries.isNotEmpty) {
+      final existingNames = _entries.map((e) {
+        String n = e.name.toLowerCase().trim();
+        if (n.startsWith('/')) n = n.substring(1);
+        return n;
+      }).toSet();
+
+      final duplicates = _selectedFiles.where((f) {
+        String n = f.name.toLowerCase().trim();
+        if (n.startsWith('/')) n = n.substring(1);
+        return existingNames.contains(n);
+      }).toList();
+
+      if (duplicates.isNotEmpty) {
+        final dupNames = duplicates.map((f) => f.name).join('\n• ');
+        final confirm = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (c) => AlertDialog(
+            title: const Row(
+              children: [
+                Icon(Icons.warning_amber_rounded, color: Colors.orange),
+                SizedBox(width: 8),
+                Text('File Sudah Ada'),
+              ],
+            ),
+            content: Text(
+              'File berikut sudah ada di ESP32:\n\n• $dupNames\n\n'
+              'Apakah Anda ingin menghapus dan mentransfer ulang (Replace)?'
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(c, false),
+                child: const Text('Batal'),
+              ),
+              ElevatedButton(
+                onPressed: () => Navigator.pop(c, true),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: GanciColors.primary,
+                  foregroundColor: Colors.white,
+                ),
+                child: const Text('Hapus & Transfer Ulang'),
+              ),
+            ],
+          ),
+        );
+
+        if (confirm != true) {
+          _toast('Pengiriman dibatalkan');
+          return;
+        }
+
+        // Hapus file lama yang duplikat terlebih dahulu sebelum kirim ulang
+        for (final dup in duplicates) {
+          try {
+            if (_isWifiConnected) {
+              await EspApTransferService().deletePath('http://192.168.4.1', dup.name);
+            } else {
+              await BleService().deleteFile(dup.name);
+            }
+          } catch (_) {}
+        }
       }
     }
 
@@ -732,38 +831,40 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
     });
     final effectiveTargetDir = _buildEffectiveTargetDirectory();
     try {
-      final ble = BleService();
-      if (ble.currentStatus == BleStatus.connected) {
-        _toast('Mengirim file via BLE...');
-        await ble.uploadFilesBle(
-          _selectedFiles,
-          targetDirectory: effectiveTargetDir,
-          onProgress: (current, total, progress) {
-            if (mounted) {
-              setState(() {
-                _uploadProgress = progress;
-                _uploadStatus = 'File $current dari $total (${(progress * 100).toStringAsFixed(0)}%)';
-              });
-            }
-          },
-        );
-        if (!mounted) return;
-        _toast('Upload BLE berhasil (${_selectedFiles.length})');
-        Provider.of<AppState>(context, listen: false).incrementFilesSynced(_selectedFiles.length);
-        setState(() {
-          _selectedFiles = const [];
-          _selectedFromFolder = false;
-          _selectedFolderName = null;
-        });
-        await _refreshAll(showToast: false);
-      } else {
-        _toast('Gagal: Bluetooth BLE tidak terhubung', isError: true);
-      }
+      _toast('Mengirim via Wi-Fi...');
+      // 1. Kunci koneksi aplikasi ke Wi-Fi ESP32 (tanpa matiin data seluler)
+      await NetworkBindingService.bindProcessToWifi(ssid: 'Ganci-AP', passphrase: '12345678');
+
+      // 2. Upload file via HTTP ke ESP32 WebServer
+      final apService = EspApTransferService();
+      await apService.uploadFiles(
+        'http://192.168.4.1',
+        _selectedFiles,
+        targetDirectory: effectiveTargetDir,
+        onProgress: (current, total, progress, fileName) {
+          if (mounted) {
+            setState(() {
+              _uploadProgress = progress;
+              _uploadStatus = 'File $current dari $total: $fileName (${(progress * 100).toStringAsFixed(0)}%)';
+            });
+          }
+        },
+      );
+
+      if (!mounted) return;
+      _toast('Upload Wi-Fi berhasil (${_selectedFiles.length} file)!');
+      Provider.of<AppState>(context, listen: false).incrementFilesSynced(_selectedFiles.length);
+      setState(() {
+        _selectedFiles = const [];
+        _selectedFromFolder = false;
+        _selectedFolderName = null;
+      });
+      await _refreshAll(showToast: false);
     } catch (e) {
       if (e.toString().contains('Dibatalkan')) {
         _toast('Upload dibatalkan');
       } else {
-        _toast('Upload gagal: $e', isError: true);
+        _toast('Upload gagal: $e');
       }
     } finally {
       if (mounted) setState(() => _uploading = false);
@@ -791,8 +892,8 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
     final confirm = await showDialog<bool>(
       context: context,
       builder: (c) => AlertDialog(
-        title: const Text('Hapus File?'),
-        content: Text('Yakin ingin menghapus ${entry.name}?'),
+        title: Text(entry.isDir ? 'Hapus Folder?' : 'Hapus File?'),
+        content: Text('Yakin ingin menghapus ${entry.name}${entry.isDir ? ' beserta seluruh isinya' : ''}?'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Batal')),
           TextButton(
@@ -805,19 +906,96 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
     if (confirm != true) return;
     
     setState(() => _loadingList = true);
-    final success = await BleService().deleteFile(entry.name);
+    bool success = false;
+
+    // 1. Coba hapus via Wi-Fi AP jika terhubung
+    if (_isWifiConnected) {
+      try {
+        await NetworkBindingService.bindProcessToWifi(ssid: 'Ganci-AP', passphrase: '12345678');
+        final apService = EspApTransferService();
+        await apService.deletePath('http://192.168.4.1', entry.name);
+        success = true;
+      } catch (e) {
+        debugPrint('Gagal hapus via Wi-Fi: $e');
+        // Fallback ke BLE jika gagal
+        final ble = BleService();
+        if (ble.currentStatus == BleStatus.connected) {
+          success = await ble.deleteFile(entry.name);
+        }
+      }
+    } else {
+      // 2. Fallback hapus via BLE
+      final ble = BleService();
+      if (ble.currentStatus == BleStatus.connected) {
+        success = await ble.deleteFile(entry.name);
+      }
+    }
+
     if (success) {
-      _toast('File dihapus');
+      _toast('${entry.isDir ? 'Folder' : 'File'} ${entry.name} berhasil dihapus');
       await _refreshList(showToast: false);
       await _refreshStatus(showToast: false);
     } else {
-      _toast('Gagal menghapus file', isError: true);
+      _toast('Gagal menghapus ${entry.isDir ? 'folder' : 'file'}');
       setState(() => _loadingList = false);
     }
   }
 
   Future<void> _deleteAll() async {
-    _toast('Hapus semua file sekaligus belum didukung via BLE.');
+    if (_entries.isEmpty) {
+      _toast('Tidak ada file untuk dihapus');
+      return;
+    }
+
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Hapus Semua File?'),
+        content: Text('Yakin ingin menghapus semua (${_entries.length}) file di ESP32?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Batal')),
+          TextButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: Text('Hapus Semua', style: TextStyle(color: GanciColors.error)),
+          ),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+
+    setState(() => _loadingList = true);
+    int deletedCount = 0;
+
+    if (_isWifiConnected) {
+      try {
+        await NetworkBindingService.bindProcessToWifi(ssid: 'Ganci-AP', passphrase: '12345678');
+        final apService = EspApTransferService();
+        for (final entry in _entries) {
+          try {
+            await apService.deletePath('http://192.168.4.1', entry.name);
+            deletedCount++;
+          } catch (_) {}
+        }
+      } catch (_) {}
+    } else {
+      final ble = BleService();
+      if (ble.currentStatus == BleStatus.connected) {
+        for (final entry in _entries) {
+          if (await ble.deleteFile(entry.name)) {
+            deletedCount++;
+          }
+        }
+      }
+    }
+
+    if (deletedCount > 0) {
+      _toast('$deletedCount file berhasil dihapus');
+      await _refreshList(showToast: false);
+      await _refreshStatus(showToast: false);
+    } else {
+      _toast('Gagal menghapus file');
+      setState(() => _loadingList = false);
+    }
   }
 
   Color _tempColor(double tempC) {
@@ -892,7 +1070,7 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
         _ApHeaderSection(
           showMenuButton: widget.showMenuButton,
           onMenuTap: widget.onMenuTap,
-          title: 'Transfer File BLE',
+          title: 'Transfer File Wi-Fi (Super Cepat)',
         ),
         const SizedBox(height: 24),
         LayoutBuilder(
@@ -931,11 +1109,12 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
 
   Widget _buildLeftColumn(GanciTheme t) {
     final bleConnected = BleService().currentStatus == BleStatus.connected;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // Connection Card (Only show when disconnected)
-        if (!bleConnected) ...[
+        // Connection Card (Hanya muncul jika Wi-Fi belum terhubung)
+        if (!_isWifiConnected) ...[
           _GlassCard(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -949,29 +1128,49 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                         color: t.primaryContainer,
                         shape: BoxShape.circle,
                       ),
-                      child: const Icon(Icons.bluetooth_disabled_rounded, color: Colors.white, size: 18),
+                      child: const Icon(Icons.wifi_rounded, color: Colors.white, size: 18),
                     ),
                     const SizedBox(width: 12),
-                    Text('BLE Belum Terhubung', style: TextStyle(color: t.textPrimary, fontSize: 18, fontWeight: FontWeight.w600, fontFamily: 'Inter')),
+                    Text('Wi-Fi Belum Terhubung', style: TextStyle(color: t.textPrimary, fontSize: 18, fontWeight: FontWeight.w600, fontFamily: 'Inter')),
                   ],
                 ),
-                const SizedBox(height: 16),
-                Text('Hubungkan perangkat ESP32 Anda lewat Bluetooth Low Energy (BLE) untuk mulai mentransfer file dan melihat statistik memori.', style: TextStyle(color: t.textSecondary, fontSize: 14, fontFamily: 'Inter')),
-                const SizedBox(height: 16),
+                const SizedBox(height: 12),
+                Text('Hubungkan HP kamu ke Wi-Fi ESP32 untuk transfer file super cepat (< 1 detik). Data seluler tetap aman!', style: TextStyle(color: t.textSecondary, fontSize: 13, fontFamily: 'Inter')),
+                const SizedBox(height: 12),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: t.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: t.glassBorder),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('• SSID: Ganci-AP', style: TextStyle(color: t.textPrimary, fontSize: 13, fontWeight: FontWeight.bold, fontFamily: 'JetBrains Mono')),
+                      const SizedBox(height: 4),
+                      Text('• Password: 12345678', style: TextStyle(color: t.textPrimary, fontSize: 13, fontWeight: FontWeight.bold, fontFamily: 'JetBrains Mono')),
+                      const SizedBox(height: 4),
+                      Text('• IP Server: 192.168.4.1', style: TextStyle(color: t.textSecondary, fontSize: 12, fontFamily: 'JetBrains Mono')),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
                 ElevatedButton.icon(
                   style: ElevatedButton.styleFrom(
                     backgroundColor: t.primary,
                     foregroundColor: Colors.white,
-                    minimumSize: const Size(double.infinity, 48),
+                    minimumSize: const Size(double.infinity, 44),
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                   ),
-                  onPressed: () {
-                    if (widget.onNavigateToSettings != null) {
-                      widget.onNavigateToSettings!();
-                    }
+                  onPressed: () async {
+                    _toast('Menghubungkan ke Wi-Fi Ganci-AP...');
+                    await NetworkBindingService.bindProcessToWifi(ssid: 'Ganci-AP', passphrase: '12345678');
+                    await _refreshAll();
                   },
-                  icon: const Icon(Icons.settings_rounded, size: 18),
-                  label: const Text('Buka Pengaturan', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14, fontFamily: 'Inter')),
+                  icon: const Icon(Icons.wifi_find_rounded, size: 18),
+                  label: const Text('Konek Wi-Fi Ganci-AP Sekarang', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
                 ),
               ],
             ),
@@ -997,10 +1196,10 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                     decoration: BoxDecoration(
-                      color: (_isConnected ? GanciColors.success : GanciColors.error).withValues(alpha: 0.12),
+                      color: ((_isConnected || _isWifiConnected) ? GanciColors.success : GanciColors.error).withValues(alpha: 0.12),
                       borderRadius: BorderRadius.circular(20),
                       border: Border.all(
-                        color: (_isConnected ? GanciColors.success : GanciColors.error).withValues(alpha: 0.3),
+                        color: ((_isConnected || _isWifiConnected) ? GanciColors.success : GanciColors.error).withValues(alpha: 0.3),
                       ),
                     ),
                     child: Row(
@@ -1009,11 +1208,11 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                         Container(
                           width: 7, height: 7,
                           decoration: BoxDecoration(
-                            color: _isConnected ? GanciColors.success : GanciColors.error,
+                            color: (_isConnected || _isWifiConnected) ? GanciColors.success : GanciColors.error,
                             shape: BoxShape.circle,
                             boxShadow: [
                               BoxShadow(
-                                color: (_isConnected ? GanciColors.success : GanciColors.error).withValues(alpha: 0.5),
+                                color: ((_isConnected || _isWifiConnected) ? GanciColors.success : GanciColors.error).withValues(alpha: 0.5),
                                 blurRadius: 6,
                               ),
                             ],
@@ -1021,9 +1220,9 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                         ),
                         const SizedBox(width: 6),
                         Text(
-                          _isConnected ? 'Connected' : 'Disconnected',
+                          (_isConnected || _isWifiConnected) ? 'Connected' : 'Disconnected',
                           style: TextStyle(
-                            color: _isConnected ? GanciColors.success : GanciColors.error,
+                            color: (_isConnected || _isWifiConnected) ? GanciColors.success : GanciColors.error,
                             fontSize: 11,
                             fontWeight: FontWeight.w600,
                             fontFamily: 'Inter',
@@ -1036,6 +1235,34 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
               ),
               const SizedBox(height: 16),
 
+              // Wi-Fi status row
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: BoxDecoration(
+                  color: t.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: t.glassBorder),
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.wifi_rounded, color: _isWifiConnected ? GanciColors.success : t.outline, size: 18),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        _isWifiConnected ? 'Wi-Fi: Ganci-AP (192.168.4.1)' : 'Wi-Fi: Belum Terhubung',
+                        style: TextStyle(color: _isWifiConnected ? GanciColors.success : t.textSecondary, fontSize: 13, fontFamily: 'JetBrains Mono', fontWeight: _isWifiConnected ? FontWeight.w600 : FontWeight.normal),
+                      ),
+                    ),
+                    Icon(
+                      _isWifiConnected ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded,
+                      color: _isWifiConnected ? GanciColors.success : t.outline,
+                      size: 18,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+
               // BLE status row
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -1046,17 +1273,17 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                 ),
                 child: Row(
                   children: [
-                    Icon(Icons.bluetooth_rounded, color: _isConnected ? GanciColors.success : t.outline, size: 18),
+                    Icon(Icons.bluetooth_rounded, color: bleConnected ? GanciColors.success : t.outline, size: 18),
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        BleService().currentStatus == BleStatus.connected ? 'Bluetooth Low Energy Connected' : 'BLE Disconnected',
+                        bleConnected ? 'Bluetooth BLE Terhubung (Low Power)' : 'BLE Standby / Idle',
                         style: TextStyle(color: t.textSecondary, fontSize: 13, fontFamily: 'JetBrains Mono'),
                       ),
                     ),
                     Icon(
-                      _isConnected ? Icons.check_circle_rounded : Icons.error_outline_rounded,
-                      color: _isConnected ? GanciColors.success : GanciColors.error,
+                      bleConnected ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded,
+                      color: bleConnected ? GanciColors.success : t.outline,
                       size: 18,
                     ),
                   ],
@@ -1153,15 +1380,21 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
 
                 // SD Card Storage Bar
                 const SizedBox(height: 10),
-                _buildUsageBar(
-                  t,
-                  icon: Icons.sd_storage_rounded,
-                  label: 'SD Card',
-                  used: _status!.fsUsedMb,
-                  total: _status!.fsTotalMb,
-                  unit: 'MB',
-                  color: const Color(0xFF7C6DD8),
-                ),
+                () {
+                  final isGb = _status!.fsTotalMb >= 1000.0;
+                  final used = isGb ? (_status!.fsUsedMb / 1024.0) : _status!.fsUsedMb;
+                  final total = isGb ? (_status!.fsTotalMb / 1024.0) : _status!.fsTotalMb;
+                  final unit = isGb ? 'GB' : 'MB';
+                  return _buildUsageBar(
+                    t,
+                    icon: Icons.sd_storage_rounded,
+                    label: 'SD Card',
+                    used: used,
+                    total: total,
+                    unit: unit,
+                    color: const Color(0xFF7C6DD8),
+                  );
+                }(),
               ],
 
               // No stats available message

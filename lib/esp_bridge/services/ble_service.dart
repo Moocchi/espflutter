@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
@@ -27,6 +28,8 @@ const String _fileCmdUuid = '12345678-1234-1234-1234-1234567890c3';
 const String _mediaStartUuid = '12345678-1234-1234-1234-1234567890f1';
 const String _mediaDataUuid = '12345678-1234-1234-1234-1234567890f2';
 const String _mediaEndUuid = '12345678-1234-1234-1234-1234567890f3';
+const String _artCmdUuid = '12345678-1234-1234-1234-1234567890b4';
+const String _artDataUuid = '12345678-1234-1234-1234-1234567890b5';
 
 const bool _sendPrevLineEachUpdate = false;
 
@@ -57,11 +60,21 @@ class BleService {
   BluetoothCharacteristic? _mediaStartChar;
   BluetoothCharacteristic? _mediaDataChar;
   BluetoothCharacteristic? _mediaEndChar;
+  BluetoothCharacteristic? _artCmdChar;
+  BluetoothCharacteristic? _artDataChar;
 
   bool _cancelUpload = false;
 
   StreamSubscription? _controlSub;
   StreamSubscription? _fileCmdSub;
+  StreamSubscription? _artCmdSub;
+  StreamSubscription? _connSub;
+  final _artAckCtrl = StreamController<String>.broadcast();
+
+  // Reconnect otomatis (mis. ESP restart / sempat keluar jangkauan) tanpa membuka aplikasi.
+  Timer? _reconnectTimer;
+  int _reconnectDelaySec = 5;
+  bool _userDisconnected = false;
 
   Future<void> _writeQueue = Future.value();
   Future<void> _lyricsWriteQueue = Future.value();
@@ -137,11 +150,7 @@ class BleService {
 
     try {
       if (Platform.isAndroid) {
-        await [
-          Permission.bluetoothScan,
-          Permission.bluetoothConnect,
-          Permission.location,
-        ].request();
+        await _ensureBlePermissions();
       }
 
       if (await FlutterBluePlus.isSupported == false) {
@@ -154,6 +163,16 @@ class BleService {
         final pName = d.platformName.trim().toLowerCase();
         final aName = d.advName.trim().toLowerCase();
         return pName == targetLower || aName == targetLower || pName.contains(targetLower) || aName.contains(targetLower);
+      }
+
+      // 0. Sambung langsung ke device terakhir lewat ID-nya (tidak perlu scan,
+      //    tetap bisa saat layar mati / aplikasi di background).
+      final prefs = await SharedPreferences.getInstance();
+      final lastId = prefs.getString(_lastDeviceIdKey);
+      if (lastId != null && lastId.isNotEmpty) {
+        await _connect(BluetoothDevice.fromId(lastId), scheduleRetry: false);
+        if (_currentStatus == BleStatus.connected) return;
+        _setStatus(BleStatus.scanning);
       }
 
       // 1. Cek apakah device sudah terhubung di FlutterBluePlus
@@ -211,15 +230,51 @@ class BleService {
         await _connect(foundDevice);
       } else {
         _setStatus(BleStatus.disconnected);
+        _scheduleReconnect();
       }
     } catch (e) {
       _setStatus(BleStatus.disconnected);
+      _scheduleReconnect();
     }
   }
 
-  Future<void> _connect(BluetoothDevice device) async {
+  static const String _lastDeviceIdKey = 'last_ble_device_id';
+
+  Future<void> _ensureBlePermissions() async {
+    final perms = [Permission.bluetoothScan, Permission.bluetoothConnect, Permission.location];
+    final missing = <Permission>[];
+    for (final p in perms) {
+      if (!await p.isGranted) missing.add(p);
+    }
+    if (missing.isEmpty) return;
+    try {
+      await missing.request();
+    } catch (e) {
+      // Tanpa Activity (berjalan di background) dialog izin tidak bisa tampil.
+      if (kDebugMode) print('BLE: permission request skipped: $e');
+    }
+  }
+
+  /// Coba sambung ulang berkala dengan jeda bertambah (5 dtk .. 60 dtk).
+  void _scheduleReconnect() {
+    if (_userDisconnected || _reconnectTimer != null) return;
+    final delay = _reconnectDelaySec;
+    _reconnectDelaySec = math.min(_reconnectDelaySec * 2, 60);
+    _reconnectTimer = Timer(Duration(seconds: delay), () async {
+      _reconnectTimer = null;
+      if (_userDisconnected || _currentStatus != BleStatus.disconnected) return;
+      if (!await isBluetoothOn()) {
+        _scheduleReconnect();
+        return;
+      }
+      await scanAndConnect();
+    });
+  }
+
+  Future<void> _connect(BluetoothDevice device, {bool scheduleRetry = true}) async {
     _setStatus(BleStatus.connecting);
     _device = device;
+    _userDisconnected = false;
     try {
       if (!device.isConnected) {
         await device.connect(
@@ -238,16 +293,33 @@ class BleService {
         } catch (_) {}
       }
 
-      device.connectionState.listen((state) {
-        if (state == BluetoothConnectionState.disconnected) {
+      await _connSub?.cancel();
+      _connSub = device.connectionState.listen((state) {
+        if (state == BluetoothConnectionState.disconnected &&
+            _currentStatus == BleStatus.connected) {
           _clearChars();
           _setStatus(BleStatus.disconnected);
+          _scheduleReconnect();
         }
       });
       await _discoverServices(device);
+
+      // ESP bisa saja baru restart: kirim ulang semuanya, jangan anggap "sudah terkirim".
+      _lastSentPosition = -1;
+      _lastSentStatus = -1;
+      _lastLyricPrev = _lastLyricActive = _lastLyricNext = '';
+      _reconnectTimer?.cancel();
+      _reconnectTimer = null;
+      _reconnectDelaySec = 5;
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_lastDeviceIdKey, device.remoteId.str);
+      } catch (_) {}
+
       _setStatus(BleStatus.connected);
     } catch (e) {
       _setStatus(BleStatus.disconnected);
+      if (scheduleRetry) _scheduleReconnect();
     }
   }
 
@@ -287,6 +359,8 @@ class BleService {
           if (uuid == _mediaStartUuid) _mediaStartChar = c;
           if (uuid == _mediaDataUuid) _mediaDataChar = c;
           if (uuid == _mediaEndUuid) _mediaEndChar = c;
+          if (uuid == _artCmdUuid) _artCmdChar = c;
+          if (uuid == _artDataUuid) _artDataChar = c;
         }
       }
     }
@@ -298,6 +372,21 @@ class BleService {
       _controlSub = _controlChar!.lastValueStream.listen((data) {
         if (data.isNotEmpty) _controlCtrl.add(data[0]);
       });
+    }
+
+    // Subscribe ART CMD notify (firmware baru membalas ART_OK / ART_BAD setelah cek CRC)
+    if (_artCmdChar != null && _artCmdChar!.properties.notify) {
+      try {
+        await _artCmdChar!.setNotifyValue(true);
+        await _artCmdSub?.cancel();
+        _artCmdSub = _artCmdChar!.lastValueStream.listen((data) {
+          if (data.isEmpty) return;
+          final str = utf8.decode(data, allowMalformed: true).replaceAll('\x00', '').trim();
+          _artAckCtrl.add(str);
+        });
+      } catch (e) {
+        if (kDebugMode) print('BLE: art notify subscribe failed: $e');
+      }
     }
 
     // Subscribe FILE CMD notify
@@ -321,8 +410,11 @@ class BleService {
   void _clearChars() {
     _controlSub?.cancel();
     _fileCmdSub?.cancel();
+    _artCmdSub?.cancel();
     _controlSub = null;
     _fileCmdSub = null;
+    _artCmdSub = null;
+    _artCmdChar = _artDataChar = null;
     
     _titleChar = _artistChar = _durationChar = _positionChar = _controlChar =
         _statusChar = null;
@@ -333,6 +425,9 @@ class BleService {
   }
 
   Future<void> disconnect() async {
+    _userDisconnected = true;  // jangan reconnect otomatis jika user sendiri yang memutus
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
     await _device?.disconnect();
     _clearChars();
     _setStatus(BleStatus.disconnected);
@@ -464,8 +559,8 @@ class BleService {
       }
       return;
     }
-    // Trim strings to max 63 chars (64-byte buffer on ESP).
-    String trimLine(String s) => s.length > 63 ? s.substring(0, 63) : s;
+    // Maks 127 byte UTF-8 (buffer 128 byte di ESP), tanpa memotong di tengah karakter.
+    String trimLine(String s) => _clipUtf8(s, 127);
 
     final p = trimLine(prev);
     final a = trimLine(active);
@@ -636,6 +731,17 @@ class BleService {
     }
   }
 
+  Future<bool> setEspWifiAp(bool enable) async {
+    if (_fileCmdChar == null) return false;
+    try {
+      await _fileCmdChar!.write(utf8.encode(enable ? 'WIFI_ON' : 'WIFI_OFF'));
+      return true;
+    } catch (e) {
+      if (kDebugMode) print('setEspWifiAp error: $e');
+      return false;
+    }
+  }
+
   // ── BLE Media Upload ──────────────────────────────────────────────────────
   Future<bool> uploadFileBle(
     String targetPath,
@@ -738,8 +844,100 @@ class BleService {
     }
   }
 
+  // ── Album Art ─────────────────────────────────────────────────────────────
+  Future<void> _artChain = Future.value();
+
+  /// Kirim album art 240x240 RGB565 (115.200 byte).
+  /// - Transfer dijalankan satu per satu (tidak pernah tumpang tindih -> tidak corrupt).
+  /// - START menyertakan CRC32; firmware baru mengecek CRC dan membalas ART_OK/ART_BAD,
+  ///   jadi gambar rusak tidak pernah ditampilkan.
+  /// - Berhenti lebih awal jika [isCancelled] mengembalikan true (mis. lagu sudah ganti).
+  Future<bool> sendAlbumArt(Uint8List rgb565, {bool Function()? isCancelled}) {
+    final done = Completer<bool>();
+    _artChain = _artChain.then((_) async {
+      bool ok = false;
+      try {
+        ok = await _sendAlbumArtNow(rgb565, isCancelled ?? () => false);
+      } finally {
+        if (!done.isCompleted) done.complete(ok);
+      }
+    }).catchError((_) {
+      if (!done.isCompleted) done.complete(false);
+    });
+    return done.future;
+  }
+
+  Future<bool> _sendAlbumArtNow(Uint8List data, bool Function() cancelled) async {
+    final cmd = _artCmdChar;
+    final dat = _artDataChar;
+    if (cmd == null || dat == null || _currentStatus != BleStatus.connected || cancelled()) {
+      return false;
+    }
+    final crc = _crc32(data).toRadixString(16).padLeft(8, '0');
+    final ackSupported = _artCmdSub != null;
+    try {
+      await cmd.write(utf8.encode('START,${data.length},$crc'), withoutResponse: false);
+      final mtu = _device?.mtuNow ?? 23;
+      final chunk = math.max(20, math.min(mtu - 3, 495));
+      for (var off = 0; off < data.length; off += chunk) {
+        if (cancelled() || _currentStatus != BleStatus.connected) {
+          if (kDebugMode) print('BLE Art: dibatalkan');
+          return false;
+        }
+        final end = math.min(off + chunk, data.length);
+        await dat.write(data.sublist(off, end), withoutResponse: true);
+      }
+      Future<String>? ack;
+      if (ackSupported) {
+        ack = _artAckCtrl.stream
+            .firstWhere((m) => m.startsWith('ART_'))
+            .timeout(const Duration(seconds: 4));
+      }
+      await cmd.write(utf8.encode('END'), withoutResponse: false);
+      if (ack != null) {
+        final reply = await ack;
+        if (kDebugMode) print('BLE Art: ESP membalas $reply');
+        return reply == 'ART_OK';
+      }
+      return true;
+    } catch (e) {
+      if (kDebugMode) print('BLE Art Error: $e');
+      return false;
+    }
+  }
+
+  static final List<int> _crcTable = List<int>.generate(256, (n) {
+    var c = n;
+    for (var k = 0; k < 8; k++) {
+      c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1);
+    }
+    return c;
+  });
+
+  /// CRC32 standar (sama dengan zlib / firmware).
+  static int _crc32(Uint8List data) {
+    var crc = 0xFFFFFFFF;
+    for (final b in data) {
+      crc = _crcTable[(crc ^ b) & 0xFF] ^ (crc >> 8);
+    }
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+  }
+
+  /// Potong string ke maksimal [maxBytes] byte UTF-8 tanpa memotong di tengah karakter.
+  static String _clipUtf8(String s, int maxBytes) {
+    final bytes = utf8.encode(s);
+    if (bytes.length <= maxBytes) return s;
+    var n = maxBytes;
+    while (n > 0 && (bytes[n] & 0xC0) == 0x80) {
+      n--;
+    }
+    return utf8.decode(bytes.sublist(0, n), allowMalformed: true);
+  }
+
   void dispose() {
+    _reconnectTimer?.cancel();
     _statusCtrl.close();
     _controlCtrl.close();
+    _artAckCtrl.close();
   }
 }

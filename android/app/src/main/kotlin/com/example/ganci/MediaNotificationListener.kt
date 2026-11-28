@@ -12,6 +12,12 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
 
+/**
+ * Memantau sesi media (Spotify, YT Music, dll). Setiap metadata/status berubah:
+ *  - album art diproses SEKALI ke MediaArtCache (RGB565 + thumbnail), bukan tiap polling
+ *  - Dart diberi tahu seketika (GanciEngine.notifyMediaChanged) supaya judul/art/lirik
+ *    langsung dikirim ke ESP32 walaupun aplikasi tidak sedang dibuka.
+ */
 class MediaNotificationListener : NotificationListenerService() {
 
     companion object {
@@ -21,71 +27,16 @@ class MediaNotificationListener : NotificationListenerService() {
         @Volatile var cachedPositionMs: Long = 0L
         @Volatile var cachedIsPlaying: Boolean = false
         @Volatile var cachedStateTimestamp: Long = 0L
-        @Volatile var cachedThumbnail: String = ""
         @Volatile var activeController: MediaController? = null
-
-        fun extractThumbnail(metadata: MediaMetadata?, context: Context): String {
-            if (metadata == null) return ""
-            try {
-                var artwork = metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
-                    ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                    ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
-                if (artwork != null) {
-                    var bmp = artwork
-                    if (bmp.width > 350 || bmp.height > 350) {
-                        bmp = android.graphics.Bitmap.createScaledBitmap(bmp, 280, 280, true)
-                    }
-                    val stream = java.io.ByteArrayOutputStream()
-                    bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 75, stream)
-                    return android.util.Base64.encodeToString(stream.toByteArray(), android.util.Base64.NO_WRAP)
-                } else {
-                    val artUri = metadata.getString(MediaMetadata.METADATA_KEY_ART_URI)
-                        ?: metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
-                        ?: metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)
-                    if (!artUri.isNullOrEmpty()) {
-                        if (artUri.startsWith("http://") || artUri.startsWith("https://")) {
-                            return artUri
-                        } else if (artUri.startsWith("content://") || artUri.startsWith("file://")) {
-                            try {
-                                val uri = android.net.Uri.parse(artUri)
-                                val inStream = context.contentResolver.openInputStream(uri)
-                                if (inStream != null) {
-                                    var bmp = android.graphics.BitmapFactory.decodeStream(inStream)
-                                    inStream.close()
-                                    if (bmp != null) {
-                                        if (bmp.width > 350 || bmp.height > 350) {
-                                            bmp = android.graphics.Bitmap.createScaledBitmap(bmp, 280, 280, true)
-                                        }
-                                        val stream = java.io.ByteArrayOutputStream()
-                                        bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 75, stream)
-                                        return android.util.Base64.encodeToString(stream.toByteArray(), android.util.Base64.NO_WRAP)
-                                    }
-                                }
-                            } catch (e: Exception) {
-                                Log.e("MediaNotification", "Failed decode artUri: $artUri", e)
-                            }
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("MediaNotification", "Error extracting thumbnail", e)
-            }
-            return ""
-        }
     }
 
     private val controllerCallback = object : MediaController.Callback() {
         override fun onMetadataChanged(metadata: MediaMetadata?) {
             if (metadata != null) {
-                cachedTitle = metadata.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
-                cachedArtist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)
-                    ?: metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST) ?: ""
-                val dur = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION)
-                Log.d("MediaNotification", "onMetadataChanged: ${cachedTitle} dur=${dur}ms")
-                if (dur > 0) cachedDurationMs = dur
-                val thumb = extractThumbnail(metadata, this@MediaNotificationListener)
-                if (thumb.isNotEmpty()) cachedThumbnail = thumb
+                seedMetadata(metadata)
+                MediaArtCache.update(metadata, this@MediaNotificationListener, fromCallback = true)
             }
+            GanciEngine.notifyMediaChanged()
         }
 
         override fun onPlaybackStateChanged(state: PlaybackState?) {
@@ -93,9 +44,17 @@ class MediaNotificationListener : NotificationListenerService() {
                 cachedIsPlaying = state.state == PlaybackState.STATE_PLAYING
                 cachedPositionMs = state.position
                 cachedStateTimestamp = System.nanoTime()
-                Log.d("MediaNotification", "onPlaybackStateChanged: playing=${cachedIsPlaying} pos=${cachedPositionMs}ms")
             }
+            GanciEngine.notifyMediaChanged()
         }
+    }
+
+    private fun seedMetadata(meta: MediaMetadata) {
+        cachedTitle = meta.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
+        cachedArtist = meta.getString(MediaMetadata.METADATA_KEY_ARTIST)
+            ?: meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST) ?: ""
+        val dur = meta.getLong(MediaMetadata.METADATA_KEY_DURATION)
+        if (dur > 0) cachedDurationMs = dur
     }
 
     override fun onListenerConnected() {
@@ -105,16 +64,14 @@ class MediaNotificationListener : NotificationListenerService() {
             val mgr = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
             val cn = ComponentName(this, MediaNotificationListener::class.java)
             val controllers = mgr.getActiveSessions(cn)
-            if (controllers.isNotEmpty()) {
-                attachController(controllers[0])
-            }
+            val playing = controllers.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+            (playing ?: controllers.firstOrNull())?.let { attachController(it) }
         } catch (_: SecurityException) {
             Log.d("MediaNotification", "getActiveSessions permission denied -- will wait for notification")
         }
 
         try {
-            val active = activeNotifications
-            active?.forEach { sbn -> tryAttachFromNotification(sbn) }
+            activeNotifications?.forEach { sbn -> tryAttachFromNotification(sbn) }
         } catch (_: Exception) {}
     }
 
@@ -136,15 +93,21 @@ class MediaNotificationListener : NotificationListenerService() {
             Log.d("MediaNotification", "Media notification removed, clearing controller")
             unregisterCallback()
             activeController = null
+            GanciEngine.notifyMediaChanged()
         }
     }
 
     private fun tryAttachFromNotification(sbn: StatusBarNotification) {
         val token = getSessionToken(sbn) ?: return
         if (activeController?.sessionToken == token) return
-        Log.d("MediaNotification", "Media notification from ${sbn.packageName} -- attaching controller")
         try {
             val controller = MediaController(this, token)
+            // Jangan pindah dari sesi yang sedang diputar ke sesi lain yang sedang diam.
+            val current = activeController
+            val currentPlaying = current?.playbackState?.state == PlaybackState.STATE_PLAYING
+            val newPlaying = controller.playbackState?.state == PlaybackState.STATE_PLAYING
+            if (current != null && currentPlaying && !newPlaying) return
+            Log.d("MediaNotification", "Media notification from ${sbn.packageName} -- attaching controller")
             attachController(controller)
         } catch (e: Exception) {
             Log.e("MediaNotification", "Failed to attach controller: ${e.message}")
@@ -162,24 +125,16 @@ class MediaNotificationListener : NotificationListenerService() {
         activeController = controller
         controller.registerCallback(controllerCallback)
 
-        val meta = controller.metadata
-        val state = controller.playbackState
-
-        if (meta != null) {
-            cachedTitle = meta.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
-            cachedArtist = meta.getString(MediaMetadata.METADATA_KEY_ARTIST)
-                ?: meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST) ?: ""
-            val dur = meta.getLong(MediaMetadata.METADATA_KEY_DURATION)
-            Log.d("MediaNotification", "Seeding cache: ${cachedTitle}, dur=${dur}ms")
-            if (dur > 0) cachedDurationMs = dur
-            val thumb = extractThumbnail(meta, this)
-            if (thumb.isNotEmpty()) cachedThumbnail = thumb
+        controller.metadata?.let {
+            seedMetadata(it)
+            MediaArtCache.update(it, this, fromCallback = true)
         }
-        if (state != null) {
-            cachedIsPlaying = state.state == PlaybackState.STATE_PLAYING
-            cachedPositionMs = state.position
+        controller.playbackState?.let {
+            cachedIsPlaying = it.state == PlaybackState.STATE_PLAYING
+            cachedPositionMs = it.position
             cachedStateTimestamp = System.nanoTime()
         }
+        GanciEngine.notifyMediaChanged()
     }
 
     private fun unregisterCallback() {

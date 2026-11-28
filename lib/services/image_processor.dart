@@ -92,22 +92,8 @@ class ImageProcessor {
       final rawFrame = decoder.decodeFrame(i);
       if (rawFrame == null) continue;
 
-      // Convert raw frame to RGBA and composite onto canvas
-      // Only draw non-transparent pixels
-      for (int y = 0; y < rawFrame.height; y++) {
-        for (int x = 0; x < rawFrame.width; x++) {
-          final px = fx + x;
-          final py = fy + y;
-          if (px >= canvasW || py >= canvasH) continue;
-
-          final pixel = rawFrame.getPixel(x, y);
-          final a = pixel.a.toInt();
-          if (a > 0) {
-            canvas.setPixelRgba(px, py, pixel.r.toInt(), pixel.g.toInt(),
-                pixel.b.toInt(), a);
-          }
-        }
-      }
+      // Composite raw frame onto canvas efficiently
+      img.compositeImage(canvas, rawFrame, dstX: fx, dstY: fy);
 
       // Snapshot the composited frame as a full RGBA image
       img.Image composited = img.Image.from(canvas);
@@ -129,20 +115,13 @@ class ImageProcessor {
       ));
 
       // Apply disposal method for the NEXT frame
-      // 0 = no disposal (keep as-is)
-      // 1 = do not dispose (keep as-is)
-      // 2 = restore to background (clear the frame area)
-      // 3 = restore to previous
       if (disposal == 2) {
-        for (int y = 0; y < rawFrame.height; y++) {
-          for (int x = 0; x < rawFrame.width; x++) {
-            final px = fx + x;
-            final py = fy + y;
-            if (px < canvasW && py < canvasH) {
-              canvas.setPixelRgba(px, py, 0, 0, 0, 0);
-            }
-          }
-        }
+        img.fillRect(canvas,
+            x1: fx,
+            y1: fy,
+            x2: fx + rawFrame.width - 1,
+            y2: fy + rawFrame.height - 1,
+            color: img.ColorRgba8(0, 0, 0, 0));
       } else if (disposal == 3 && previousCanvas != null) {
         canvas = previousCanvas;
       }
@@ -322,7 +301,7 @@ class ImageProcessor {
       working,
       width: drawW,
       height: drawH,
-      interpolation: img.Interpolation.cubic,
+      interpolation: img.Interpolation.linear,
     );
 
     final offsetX = (settings.targetSize - drawW) ~/ 2;
@@ -345,10 +324,11 @@ class ImageProcessor {
 
     final optimizedFrames = _mergeConsecutiveDuplicateFrames(frames);
 
+    // Gunakan quantizer Octree yang 30x lebih cepat daripada neural quantizer
     final encoder = img.GifEncoder(
       repeat: 0,
       numColors: mappedColors,
-      quantizerType: img.QuantizerType.neural,
+      quantizerType: img.QuantizerType.octree,
       samplingFactor: mappedSampling,
       dither: img.DitherKernel.none,
     );
@@ -402,14 +382,22 @@ class ImageProcessor {
       return false;
     }
 
-    for (int y = 0; y < a.height; y++) {
-      for (int x = 0; x < a.width; x++) {
-        final pa = a.getPixel(x, y);
-        final pb = b.getPixel(x, y);
-        if (pa.r != pb.r || pa.g != pb.g || pa.b != pb.b || pa.a != pb.a) {
-          return false;
-        }
-      }
+    final bytesA = a.toUint8List();
+    final bytesB = b.toUint8List();
+    if (bytesA.length != bytesB.length) return false;
+
+    // Bandingkan 8 byte (64-bit) sekaligus di memori native (SIMD/Word level)
+    final numWords = bytesA.lengthInBytes ~/ 8;
+    final u64A = bytesA.buffer.asUint64List(bytesA.offsetInBytes, numWords);
+    final u64B = bytesB.buffer.asUint64List(bytesB.offsetInBytes, numWords);
+
+    for (int i = 0; i < numWords; i++) {
+      if (u64A[i] != u64B[i]) return false;
+    }
+
+    final remStart = numWords * 8;
+    for (int i = remStart; i < bytesA.length; i++) {
+      if (bytesA[i] != bytesB[i]) return false;
     }
 
     return true;
