@@ -10,9 +10,11 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'dart:async';
 import '../services/esp_ap_transfer_service.dart';
+import '../services/media_thumbnail_service.dart';
 import '../services/network_binding_service.dart';
 import '../esp_bridge/services/ble_service.dart';
 import '../widgets/app_toast.dart';
+import '../widgets/media_thumbnail.dart';
 import 'package:provider/provider.dart';
 import '../providers/app_state.dart';
 
@@ -51,6 +53,7 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
   bool _hasFetchedListOnce = false;
   bool _obscurePassword = true;
   bool _isWifiConnected = false;
+  bool _autoStartedWifiAp = false;
 
   @override
   void initState() {
@@ -65,10 +68,81 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
     _autoConnectWifiAndRefresh();
   }
 
-  Future<void> _autoConnectWifiAndRefresh() async {
+  /// Pastikan ESP32 sudah membuka menu Wi-Fi Transfer dan HP terhubung ke Ganci-AP.
+  /// Jika Wi-Fi AP ESP32 belum aktif dan Bluetooth tersambung, otomatis kirim perintah
+  /// WIFI_ON lewat BLE agar ESP32 langsung membuka menu transfer sendiri!
+  Future<bool> _ensureWifiApReady({
+    bool triggerViaBle = true,
+    bool bindWifi = true,
+    void Function(String msg)? onStage,
+  }) async {
+    final apService = EspApTransferService();
+
+    // 1. Cek cepat apakah Ganci-AP sudah langsung bisa dijangkau
     try {
-      await NetworkBindingService.bindProcessToWifi(ssid: 'Ganci-AP', passphrase: '12345678');
+      final st = await apService
+          .getStatus('http://192.168.4.1')
+          .timeout(const Duration(milliseconds: 1600));
+      if (mounted) {
+        setState(() {
+          _status = st;
+          _isConnected = true;
+          _isWifiConnected = true;
+        });
+      }
+      return true;
     } catch (_) {}
+
+    // 2. Belum aktif -> bangunkan menu Wi-Fi Transfer di ESP32 lewat Bluetooth!
+    final ble = BleService();
+    if (triggerViaBle && ble.currentStatus == BleStatus.connected) {
+      onStage?.call('Membuka menu transfer di ESP32...');
+      final sent = await ble.setEspWifiAp(true);
+      if (sent) {
+        _autoStartedWifiAp = true;
+        await Future.delayed(const Duration(milliseconds: 900));
+      }
+    }
+
+    // 3. Ikat koneksi Wi-Fi proses ke Ganci-AP
+    if (bindWifi) {
+      onStage?.call('Menghubungkan ke Wi-Fi Ganci-AP...');
+      try {
+        await NetworkBindingService.bindProcessToWifi(
+          ssid: 'Ganci-AP',
+          passphrase: '12345678',
+        );
+      } catch (_) {}
+    }
+
+    // 4. Tunggu server HTTP ESP32 siap (hingga 4 percobaan singkat)
+    for (int attempt = 0; attempt < 4; attempt++) {
+      if (!mounted) return false;
+      try {
+        final st = await apService
+            .getStatus('http://192.168.4.1')
+            .timeout(const Duration(seconds: 2));
+        if (mounted) {
+          setState(() {
+            _status = st;
+            _isConnected = true;
+            _isWifiConnected = true;
+          });
+        }
+        return true;
+      } catch (_) {
+        await Future.delayed(const Duration(milliseconds: 700));
+      }
+    }
+
+    if (mounted) {
+      setState(() => _isWifiConnected = false);
+    }
+    return false;
+  }
+
+  Future<void> _autoConnectWifiAndRefresh() async {
+    await _ensureWifiApReady(triggerViaBle: true, bindWifi: true);
     if (mounted) {
       await _refreshAll(showToast: false);
     }
@@ -80,6 +154,9 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
     // supaya fitur lain (mis. pencarian lirik) bisa memakai internet lagi.
     NetworkBindingService.transferInProgress = false;
     NetworkBindingService.unbindProcess();
+    if (_autoStartedWifiAp && BleService().currentStatus == BleStatus.connected) {
+      unawaited(BleService().setEspWifiAp(false));
+    }
     _bleSub?.cancel();
     _targetDirCtrl.dispose();
     super.dispose();
@@ -266,34 +343,58 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
     if (!mounted) return null;
 
     Set<String> selectedPaths = {};
+    String? cachedDirPath;
+    List<FileSystemEntity> cachedEntities = [];
+    Map<String, String> cachedSizes = {};
+
+    void loadDirectory(Directory dir) {
+      if (cachedDirPath == dir.path) return;
+      cachedDirPath = dir.path;
+      cachedSizes = {};
+      try {
+        cachedEntities = dir
+            .listSync(followLinks: false)
+            .where((e) {
+              if (e is Directory) return true;
+              if (e is File) {
+                final path = e.path.toLowerCase();
+                if (path.endsWith('.qoi') ||
+                    path.endsWith('.bin') ||
+                    path.endsWith('.gif')) {
+                  return true;
+                }
+              }
+              return false;
+            })
+            .toList()
+          ..sort((a, b) {
+            if (a is Directory && b is File) return -1;
+            if (a is File && b is Directory) return 1;
+            return a.path.toLowerCase().compareTo(b.path.toLowerCase());
+          });
+        for (final e in cachedEntities) {
+          if (e is Directory) {
+            cachedSizes[e.path] = _formatBytes(_getFolderSizeSync(e));
+          } else if (e is File) {
+            try {
+              cachedSizes[e.path] = _formatBytes(e.lengthSync());
+            } catch (_) {
+              cachedSizes[e.path] = '';
+            }
+          }
+        }
+      } catch (_) {
+        cachedEntities = [];
+      }
+    }
 
     return showDialog<List<PlatformFile>>(
       context: context,
       builder: (dialogContext) {
         return StatefulBuilder(
           builder: (context, setDialogState) {
-            List<FileSystemEntity> entities = [];
-            try {
-              entities = currentDir
-                  .listSync(followLinks: false)
-                  .where((e) {
-                    if (e is Directory) return true;
-                    if (e is File) {
-                      final path = e.path.toLowerCase();
-                      if (path.endsWith('.qoi') || path.endsWith('.bin') || path.endsWith('.gif')) return true;
-                    }
-                    return false;
-                  })
-                  .toList()
-                ..sort((a, b) {
-                  if (a is Directory && b is File) return -1;
-                  if (a is File && b is Directory) return 1;
-                  return a.path.toLowerCase().compareTo(b.path.toLowerCase());
-                });
-            } catch (_) {
-              entities = [];
-            }
-
+            loadDirectory(currentDir);
+            final entities = cachedEntities;
             final canGoUp = currentDir.path != root.path;
 
             return Theme(
@@ -311,7 +412,7 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                 title: const Text('Pilih File/Folder (.qoi/.bin/.gif)', style: TextStyle(color: Color(0xFF3F4670), fontSize: 18, fontWeight: FontWeight.bold)),
                 content: SizedBox(
                 width: 460,
-                height: 420,
+                height: 440,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -344,7 +445,7 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                                   setDialogState(() => currentDir = parent);
                                 }
                               : null,
-                          icon: const Icon(Icons.arrow_upward_rounded),
+                          icon: const Icon(Icons.arrow_upward_rounded, size: 18),
                           label: const Text('Naik'),
                         ),
                         const SizedBox(width: 8),
@@ -352,12 +453,17 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                           onPressed: () {
                             setDialogState(() => currentDir = Directory(root.path));
                           },
-                          icon: const Icon(Icons.home_rounded),
+                          icon: const Icon(Icons.home_rounded, size: 18),
                           label: const Text('Root'),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Ketuk thumbnail untuk preview layar bulat',
+                      style: TextStyle(fontSize: 11, color: Color(0xFF7B819A)),
+                    ),
+                    const SizedBox(height: 6),
                     Expanded(
                       child: entities.isEmpty
                           ? const Center(
@@ -372,63 +478,77 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                                 final entity = entities[index];
                                 final name = entity.path.split('/').last;
                                 final isDir = entity is Directory;
-                                
+                                final sizeStr = cachedSizes[entity.path] ?? '';
+
                                 if (isDir) {
                                   final isSelected = selectedPaths.contains(entity.path);
-                                  final folderSize = _getFolderSizeSync(entity as Directory);
-                                  final folderSizeStr = _formatBytes(folderSize);
                                   return ListTile(
-                                    dense: true,
-                                    leading: const Icon(Icons.folder_rounded, color: Color(0xFF6252E7)),
-                                    title: Text(name),
-                                    trailing: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text(folderSizeStr, style: const TextStyle(color: Color(0xFF5F6680), fontSize: 12)),
-                                        const SizedBox(width: 8),
-                                        Checkbox(
-                                          value: isSelected,
-                                          onChanged: (val) {
-                                            setDialogState(() {
-                                              if (val == true) {
-                                                selectedPaths.add(entity.path);
-                                              } else {
-                                                selectedPaths.remove(entity.path);
-                                              }
-                                            });
-                                          },
-                                        ),
-                                      ],
+                                    contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                                    leading: MediaThumbnail(
+                                      folderPath: entity.path,
+                                      fileName: name,
+                                      size: 44,
+                                      borderRadius: 10,
+                                      subtitle: sizeStr.isNotEmpty ? 'Folder • $sizeStr' : 'Folder',
+                                    ),
+                                    title: Text(
+                                      name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                                    ),
+                                    subtitle: Text(
+                                      sizeStr.isNotEmpty ? 'Folder • $sizeStr' : 'Folder',
+                                      style: const TextStyle(color: Color(0xFF5F6680), fontSize: 12),
+                                    ),
+                                    trailing: Checkbox(
+                                      value: isSelected,
+                                      onChanged: (val) {
+                                        setDialogState(() {
+                                          if (val == true) {
+                                            selectedPaths.add(entity.path);
+                                          } else {
+                                            selectedPaths.remove(entity.path);
+                                          }
+                                        });
+                                      },
                                     ),
                                     onTap: () {
-                                      setDialogState(() => currentDir = entity as Directory);
+                                      setDialogState(() => currentDir = entity);
                                     },
                                   );
                                 } else {
                                   final isSelected = selectedPaths.contains(entity.path);
-                                  final sizeStr = _formatBytes((entity as File).lengthSync());
                                   return ListTile(
-                                    dense: true,
-                                    leading: const Icon(Icons.insert_drive_file_rounded, color: Color(0xFF5F6680)),
-                                    title: Text(name),
-                                    trailing: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text(sizeStr, style: const TextStyle(color: Color(0xFF5F6680), fontSize: 12)),
-                                        const SizedBox(width: 8),
-                                        Checkbox(
-                                          value: isSelected,
-                                          onChanged: (val) {
-                                            setDialogState(() {
-                                              if (val == true) {
-                                                selectedPaths.add(entity.path);
-                                              } else {
-                                                selectedPaths.remove(entity.path);
-                                              }
-                                            });
-                                          },
-                                        ),
-                                      ],
+                                    contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                                    leading: MediaThumbnail(
+                                      filePath: entity.path,
+                                      fileName: name,
+                                      size: 44,
+                                      borderRadius: 10,
+                                      subtitle: sizeStr,
+                                    ),
+                                    title: Text(
+                                      name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                                    ),
+                                    subtitle: Text(
+                                      sizeStr,
+                                      style: const TextStyle(color: Color(0xFF5F6680), fontSize: 12),
+                                    ),
+                                    trailing: Checkbox(
+                                      value: isSelected,
+                                      onChanged: (val) {
+                                        setDialogState(() {
+                                          if (val == true) {
+                                            selectedPaths.add(entity.path);
+                                          } else {
+                                            selectedPaths.remove(entity.path);
+                                          }
+                                        });
+                                      },
                                     ),
                                     onTap: () {
                                       setDialogState(() {
@@ -675,12 +795,14 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                                 final dir = dirs[index];
                                 final name = dir.path.split('/').last;
                                 return ListTile(
-                                  dense: true,
-                                  leading: const Icon(
-                                    Icons.folder_rounded,
-                                    color: Color(0xFF6252E7),
+                                  contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                                  leading: MediaThumbnail(
+                                    folderPath: dir.path,
+                                    fileName: name,
+                                    size: 40,
+                                    borderRadius: 9,
                                   ),
-                                  title: Text(name),
+                                  title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
                                   onTap: () {
                                     setDialogState(() => currentDir = dir);
                                   },
@@ -827,46 +949,103 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
     setState(() {
       _uploading = true;
       _uploadProgress = 0.0;
-      _uploadStatus = 'Mempersiapkan...';
+      _uploadStatus = 'Menyiapkan transfer ke ESP32...';
     });
+    MediaThumbnailService.setRemotePaused(true);
     final effectiveTargetDir = _buildEffectiveTargetDirectory();
-    try {
-      _toast('Mengirim via Wi-Fi...');
-      // 1. Kunci koneksi aplikasi ke Wi-Fi ESP32 (tanpa matiin data seluler)
-      await NetworkBindingService.bindProcessToWifi(ssid: 'Ganci-AP', passphrase: '12345678');
+    final filesToSend = List<PlatformFile>.from(_selectedFiles);
+    final ble = BleService();
+    bool uploaded = false;
+    String usedChannel = 'Wi-Fi';
 
-      // 2. Upload file via HTTP ke ESP32 WebServer
-      final apService = EspApTransferService();
-      await apService.uploadFiles(
-        'http://192.168.4.1',
-        _selectedFiles,
-        targetDirectory: effectiveTargetDir,
-        onProgress: (current, total, progress, fileName) {
-          if (mounted) {
-            setState(() {
-              _uploadProgress = progress;
-              _uploadStatus = 'File $current dari $total: $fileName (${(progress * 100).toStringAsFixed(0)}%)';
-            });
-          }
+    try {
+      // 1. Coba jalur cepat Wi-Fi AP (otomatis bangunkan menu transfer di ESP32 lewat BLE jika belum dibuka!)
+      final wifiReady = await _ensureWifiApReady(
+        triggerViaBle: true,
+        bindWifi: true,
+        onStage: (msg) {
+          if (mounted) setState(() => _uploadStatus = msg);
         },
       );
 
+      if (wifiReady) {
+        try {
+          if (mounted) {
+            setState(() => _uploadStatus = 'Mengirim via Wi-Fi...');
+          }
+          final apService = EspApTransferService();
+          await apService.uploadFiles(
+            'http://192.168.4.1',
+            filesToSend,
+            targetDirectory: effectiveTargetDir,
+            onProgress: (current, total, progress, fileName) {
+              if (mounted) {
+                setState(() {
+                  _uploadProgress = progress;
+                  _uploadStatus = 'File $current dari $total: $fileName (${(progress * 100).toStringAsFixed(0)}%)';
+                });
+              }
+            },
+          );
+          uploaded = true;
+          usedChannel = 'Wi-Fi';
+        } catch (e) {
+          if (e.toString().contains('Dibatalkan')) rethrow;
+          // Wi-Fi sempat gagal -> lanjut fallback mulus ke Bluetooth jika tersambung
+          if (kDebugMode) print('Wi-Fi upload fallback ke BLE: $e');
+        }
+      }
+
+      // 2. Fallback otomatis lewat Bluetooth (BLE): ESP32 langsung deteksi & buka layar terima file!
+      if (!uploaded && ble.currentStatus == BleStatus.connected) {
+        if (mounted) {
+          setState(() {
+            _uploadProgress = 0.0;
+            _uploadStatus = 'Mengirim lewat Bluetooth...';
+          });
+        }
+        await ble.uploadFilesBle(
+          filesToSend,
+          targetDirectory: effectiveTargetDir,
+          onProgress: (current, total, progress) {
+            if (mounted) {
+              final fName = (current - 1 < filesToSend.length)
+                  ? filesToSend[current - 1].name
+                  : '';
+              setState(() {
+                _uploadProgress = progress;
+                _uploadStatus = 'BT File $current/$total: $fName (${(progress * 100).toStringAsFixed(0)}%)';
+              });
+            }
+          },
+        );
+        uploaded = true;
+        usedChannel = 'Bluetooth';
+      }
+
       if (!mounted) return;
-      _toast('Upload Wi-Fi berhasil (${_selectedFiles.length} file)!');
-      Provider.of<AppState>(context, listen: false).incrementFilesSynced(_selectedFiles.length);
-      setState(() {
-        _selectedFiles = const [];
-        _selectedFromFolder = false;
-        _selectedFolderName = null;
-      });
-      await _refreshAll(showToast: false);
+      if (uploaded) {
+        MediaThumbnailService.clearRemoteCache();
+        _toast('Upload $usedChannel berhasil (${filesToSend.length} file)!');
+        Provider.of<AppState>(context, listen: false).incrementFilesSynced(filesToSend.length);
+        setState(() {
+          _selectedFiles = const [];
+          _selectedFromFolder = false;
+          _selectedFolderName = null;
+        });
+        await _refreshAll(showToast: false);
+      } else {
+        _toast('Sambungkan Bluetooth atau Wi-Fi Ganci-AP dulu');
+      }
     } catch (e) {
       if (e.toString().contains('Dibatalkan')) {
         _toast('Upload dibatalkan');
       } else {
-        _toast('Upload gagal: $e');
+        if (kDebugMode) print('Upload error: $e');
+        _toast('Sambungkan Bluetooth atau Wi-Fi Ganci-AP lalu coba lagi');
       }
     } finally {
+      MediaThumbnailService.setRemotePaused(false);
       if (mounted) setState(() => _uploading = false);
     }
   }
@@ -932,6 +1111,7 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
     }
 
     if (success) {
+      MediaThumbnailService.clearRemoteCache();
       _toast('${entry.isDir ? 'Folder' : 'File'} ${entry.name} berhasil dihapus');
       await _refreshList(showToast: false);
       await _refreshStatus(showToast: false);
@@ -989,6 +1169,7 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
     }
 
     if (deletedCount > 0) {
+      MediaThumbnailService.clearRemoteCache();
       _toast('$deletedCount file berhasil dihapus');
       await _refreshList(showToast: false);
       await _refreshStatus(showToast: false);
@@ -1165,8 +1346,8 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                   ),
                   onPressed: () async {
-                    _toast('Menghubungkan ke Wi-Fi Ganci-AP...');
-                    await NetworkBindingService.bindProcessToWifi(ssid: 'Ganci-AP', passphrase: '12345678');
+                    _toast('Membuka menu transfer & menghubungkan Wi-Fi...');
+                    await _ensureWifiApReady(triggerViaBle: true, bindWifi: true);
                     await _refreshAll();
                   },
                   icon: const Icon(Icons.wifi_find_rounded, size: 18),
@@ -1625,9 +1806,11 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                         itemCount: _entries.length,
                         itemBuilder: (context, index) {
                           final entry = _entries[index];
-                          final isImage = entry.name.endsWith('.bin') || entry.name.endsWith('.gif') || entry.name.endsWith('.qoi');
-                          final isCode = entry.name.endsWith('.h') || entry.name.endsWith('.json');
-                          
+                          final lowerName = entry.name.toLowerCase();
+                          final isImage = lowerName.endsWith('.bin') || lowerName.endsWith('.gif') || lowerName.endsWith('.qoi');
+                          final isCode = lowerName.endsWith('.h') || lowerName.endsWith('.json');
+                          final canRemotePreview = _isWifiConnected && (entry.isDir || isImage);
+
                           IconData iconData = Icons.insert_drive_file_outlined;
                           Color iconColor = t.outline;
                           if (entry.isDir) {
@@ -1640,17 +1823,17 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                             iconData = Icons.code;
                             iconColor = GanciColors.warning;
                           }
-                          
+
                           final extIdx = entry.name.lastIndexOf('.');
                           final nameNoExt = extIdx != -1 ? entry.name.substring(0, extIdx) : entry.name;
                           final ext = extIdx != -1 ? entry.name.substring(extIdx) : '';
                           final displayExt = nameNoExt.length > 20 ? ' $ext' : ext;
-                          
+
                           return Container(
                             margin: const EdgeInsets.only(bottom: 8),
-                            padding: const EdgeInsets.all(12),
+                            padding: const EdgeInsets.all(10),
                             decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(8),
+                              borderRadius: BorderRadius.circular(10),
                               border: Border.all(color: Colors.transparent),
                             ),
                             child: Row(
@@ -1659,7 +1842,29 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                                 Expanded(
                                   child: Row(
                                     children: [
-                                      Icon(iconData, color: iconColor, size: 24),
+                                      if (canRemotePreview)
+                                        MediaThumbnail(
+                                          remoteBaseUrl: 'http://192.168.4.1',
+                                          remotePath: entry.name,
+                                          remoteSize: entry.size,
+                                          remoteIsDir: entry.isDir,
+                                          fileName: entry.name,
+                                          size: 42,
+                                          borderRadius: 10,
+                                          subtitle: entry.isDir
+                                              ? 'Folder di ESP32'
+                                              : _formatBytes(entry.size),
+                                        )
+                                      else
+                                        Container(
+                                          width: 42,
+                                          height: 42,
+                                          decoration: BoxDecoration(
+                                            color: t.surfaceContainerLow,
+                                            borderRadius: BorderRadius.circular(10),
+                                          ),
+                                          child: Icon(iconData, color: iconColor, size: 22),
+                                        ),
                                       const SizedBox(width: 12),
                                       Expanded(
                                         child: Column(
@@ -1745,14 +1950,36 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                 decoration: BoxDecoration(
                   color: t.surfaceContainerHigh,
-                  borderRadius: BorderRadius.circular(6),
+                  borderRadius: BorderRadius.circular(8),
                 ),
                 child: Row(
                   children: [
-                    Icon(Icons.insert_drive_file_rounded, color: t.outline, size: 16),
-                    const SizedBox(width: 8),
+                    MediaThumbnail(
+                      filePath: f.path,
+                      bytes: f.bytes,
+                      fileName: f.name,
+                      size: 40,
+                      borderRadius: 8,
+                      subtitle: _formatBytes(f.size),
+                    ),
+                    const SizedBox(width: 10),
                     Expanded(
-                      child: Text('${f.name} (${_formatBytes(f.size)})', style: TextStyle(fontSize: 12, color: t.textSecondary, fontFamily: 'Inter')),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            f.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.textPrimary, fontFamily: 'Inter'),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _formatBytes(f.size),
+                            style: TextStyle(fontSize: 11, color: t.textSecondary, fontFamily: 'Inter'),
+                          ),
+                        ],
+                      ),
                     ),
                     InkWell(
                       onTap: () {
@@ -1760,7 +1987,7 @@ class _ApTransferGuideContentState extends State<ApTransferGuideContent> {
                           _selectedFiles.remove(f);
                         });
                       },
-                      child: Icon(Icons.close_rounded, size: 16, color: GanciColors.error),
+                      child: Icon(Icons.close_rounded, size: 18, color: GanciColors.error),
                     ),
                   ],
                 ),

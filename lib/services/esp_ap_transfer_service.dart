@@ -67,6 +67,16 @@ class EspFsEntry {
   }
 }
 
+class RemoteMediaBytes {
+  final Uint8List bytes;
+  final String resolvedName;
+
+  const RemoteMediaBytes({
+    required this.bytes,
+    required this.resolvedName,
+  });
+}
+
 class EspApTransferService {
   final http.Client _client;
 
@@ -110,6 +120,35 @@ class EspApTransferService {
         .toList(growable: false);
   }
 
+  /// Ambil bytes file (atau frame pertama untuk folder) dari ESP32 via Wi-Fi AP.
+  /// Mengembalikan null jika endpoint belum tersedia / file tidak ditemukan.
+  Future<RemoteMediaBytes?> fetchFileBytes(
+    String baseUrl,
+    String path, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    final normalized = path.startsWith('/') ? path : '/$path';
+    final uri = _uri(baseUrl, '/file').replace(
+      queryParameters: {'path': normalized},
+    );
+    try {
+      final response = await _client.get(uri).timeout(timeout);
+      if (response.statusCode != 200 || response.bodyBytes.isEmpty) {
+        return null;
+      }
+      final headerName = response.headers['x-resolved-file'];
+      final resolved = (headerName != null && headerName.trim().isNotEmpty)
+          ? headerName.trim()
+          : normalized.split('/').last;
+      return RemoteMediaBytes(
+        bytes: response.bodyBytes,
+        resolvedName: resolved,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> deletePath(String baseUrl, String path) async {
     final normalized = path.startsWith('/') ? path : '/$path';
     final response = await _client.post(
@@ -146,18 +185,53 @@ class EspApTransferService {
       }
 
       final remotePath = _buildRemotePath(normalizedDir, file.name);
-      final request = http.MultipartRequest('POST', _uri(baseUrl, '/upload'));
-      request.files.add(
-        http.MultipartFile.fromBytes(
-          'file',
-          bytes,
-          filename: remotePath,
-        ),
+      final uploadUri = _uri(baseUrl, '/upload').replace(
+        queryParameters: {
+          'path': remotePath,
+          'size': bytes.length.toString(),
+        },
       );
 
-      final streamed = await _client.send(request).timeout(const Duration(seconds: 45));
-      if (streamed.statusCode != 200) {
-        throw Exception('Upload ${file.name} gagal (${streamed.statusCode})');
+      bool fileOk = false;
+      Object? lastErr;
+      for (int attempt = 0; attempt < 2 && !fileOk; attempt++) {
+        try {
+          final request = http.MultipartRequest('POST', uploadUri);
+          request.files.add(
+            http.MultipartFile.fromBytes(
+              'file',
+              bytes,
+              filename: remotePath,
+            ),
+          );
+
+          final streamed = await _client.send(request).timeout(const Duration(seconds: 45));
+          final respBody = await streamed.stream.bytesToString();
+          if (streamed.statusCode != 200) {
+            throw Exception('Upload ${file.name} gagal (${streamed.statusCode})');
+          }
+          // Jika firmware baru menyertakan field "bytes", pastikan ukurannya persis sama!
+          try {
+            final parsed = jsonDecode(respBody);
+            if (parsed is Map<String, dynamic> && parsed['bytes'] is num) {
+              final espBytes = (parsed['bytes'] as num).toInt();
+              if (espBytes != bytes.length) {
+                throw Exception('Ukuran tidak cocok ($espBytes != ${bytes.length})');
+              }
+            }
+          } catch (e) {
+            if (e.toString().contains('Ukuran tidak cocok')) rethrow;
+          }
+          fileOk = true;
+        } catch (e) {
+          lastErr = e;
+          if (attempt == 0) {
+            await Future.delayed(const Duration(milliseconds: 350));
+          }
+        }
+      }
+      if (!fileOk) {
+        throw lastErr ?? Exception('Upload ${file.name} gagal');
       }
 
       onProgress?.call(i + 1, files.length, (i + 1) / files.length, file.name);

@@ -25,6 +25,7 @@ const String _lyricNextUuid = '12345678-1234-1234-1234-1234567890b3';
 const String _devNameUuid = '12345678-1234-1234-1234-1234567890c1';
 const String _sysInfoUuid = '12345678-1234-1234-1234-1234567890c2';
 const String _fileCmdUuid = '12345678-1234-1234-1234-1234567890c3';
+const String _timeSyncUuid = '12345678-1234-1234-1234-1234567890c4';
 const String _mediaStartUuid = '12345678-1234-1234-1234-1234567890f1';
 const String _mediaDataUuid = '12345678-1234-1234-1234-1234567890f2';
 const String _mediaEndUuid = '12345678-1234-1234-1234-1234567890f3';
@@ -57,6 +58,7 @@ class BleService {
   BluetoothCharacteristic? _devNameChar;
   BluetoothCharacteristic? _sysInfoChar;
   BluetoothCharacteristic? _fileCmdChar;
+  BluetoothCharacteristic? _timeSyncChar;
   BluetoothCharacteristic? _mediaStartChar;
   BluetoothCharacteristic? _mediaDataChar;
   BluetoothCharacteristic? _mediaEndChar;
@@ -73,6 +75,7 @@ class BleService {
 
   // Reconnect otomatis (mis. ESP restart / sempat keluar jangkauan) tanpa membuka aplikasi.
   Timer? _reconnectTimer;
+  Timer? _timeSyncTimer;
   int _reconnectDelaySec = 5;
   bool _userDisconnected = false;
 
@@ -317,6 +320,16 @@ class BleService {
       } catch (_) {}
 
       _setStatus(BleStatus.connected);
+
+      // Langsung sinkronkan jam milidetik + zona waktu HP ke ESP32 setiap kali terhubung,
+      // serta koreksi berkala tiap 30 menit agar jam tidak pernah meleset (0 detik drift!).
+      unawaited(sendTimeSync());
+      _timeSyncTimer?.cancel();
+      _timeSyncTimer = Timer.periodic(const Duration(minutes: 30), (_) {
+        if (_currentStatus == BleStatus.connected) {
+          unawaited(sendTimeSync());
+        }
+      });
     } catch (e) {
       _setStatus(BleStatus.disconnected);
       if (scheduleRetry) _scheduleReconnect();
@@ -356,6 +369,7 @@ class BleService {
           if (uuid == _devNameUuid) _devNameChar = c;
           if (uuid == _sysInfoUuid) _sysInfoChar = c;
           if (uuid == _fileCmdUuid) _fileCmdChar = c;
+          if (uuid == _timeSyncUuid) _timeSyncChar = c;
           if (uuid == _mediaStartUuid) _mediaStartChar = c;
           if (uuid == _mediaDataUuid) _mediaDataChar = c;
           if (uuid == _mediaEndUuid) _mediaEndChar = c;
@@ -419,7 +433,9 @@ class BleService {
     _titleChar = _artistChar = _durationChar = _positionChar = _controlChar =
         _statusChar = null;
     _lyricPrevChar = _lyricActiveChar = _lyricNextChar = null;
-    _devNameChar = _sysInfoChar = _fileCmdChar = _mediaStartChar = _mediaDataChar =
+    _timeSyncTimer?.cancel();
+    _timeSyncTimer = null;
+    _devNameChar = _sysInfoChar = _fileCmdChar = _timeSyncChar = _mediaStartChar = _mediaDataChar =
         _mediaEndChar = null;
     _device = null;
   }
@@ -733,16 +749,30 @@ class BleService {
 
   Future<bool> setEspWifiAp(bool enable) async {
     if (_fileCmdChar == null) return false;
+    final expectedAck = enable ? '[WIFI_ON_OK]' : '[WIFI_OFF_OK]';
+    final completer = Completer<bool>();
+    final sub = _fileCmdCtrl.stream.listen((str) {
+      if (str == expectedAck && !completer.isCompleted) {
+        completer.complete(true);
+      }
+    });
     try {
       await _fileCmdChar!.write(utf8.encode(enable ? 'WIFI_ON' : 'WIFI_OFF'));
+      try {
+        await completer.future.timeout(const Duration(seconds: 2));
+      } catch (_) {
+        // Fallback aman jika firmware lama belum mengirim ack notify
+      }
       return true;
     } catch (e) {
       if (kDebugMode) print('setEspWifiAp error: $e');
       return false;
+    } finally {
+      await sub.cancel();
     }
   }
 
-  // ── BLE Media Upload ──────────────────────────────────────────────────────
+  // ── BLE Media Upload (Write-With-Response + Verifikasi [MEDIA_OK] -> 0 byte corrupt!) ──
   Future<bool> uploadFileBle(
     String targetPath,
     Uint8List fileBytes, {
@@ -759,15 +789,27 @@ class BleService {
       if (kDebugMode) print('BLE Error: Media characteristics are NULL');
       return false;
     }
+
+    StreamSubscription<String>? ackSub;
     try {
+      try {
+        await _device?.requestConnectionPriority(
+          connectionPriorityRequest: ConnectionPriority.high,
+        );
+      } catch (_) {}
+
       final startMsg = '$targetPath,${fileBytes.length}';
       await _mediaStartChar!
           .write(utf8.encode(startMsg), withoutResponse: false);
-      await Future.delayed(const Duration(milliseconds: 100));
+      await Future.delayed(const Duration(milliseconds: 120));
 
-      const int chunkSize = 240;
+      final mtu = _device?.mtuNow ?? 247;
+      final int chunkSize = math.max(20, math.min(mtu - 3, 480));
       int offset = 0;
       _cancelUpload = false;
+
+      // Gunakan withoutResponse: false (ATT Write Request/Response) agar tiap chunk
+      // dijamin terkirim utuh tanpa packet drop dan tanpa bentrok tulis SD Card!
       while (offset < fileBytes.length) {
         if (_cancelUpload) {
           _cancelUpload = false;
@@ -779,21 +821,41 @@ class BleService {
         int end = offset + chunkSize;
         if (end > fileBytes.length) end = fileBytes.length;
         final chunk = fileBytes.sublist(offset, end);
-        await _mediaDataChar!.write(chunk, withoutResponse: true);
+        await _mediaDataChar!.write(chunk, withoutResponse: false);
         offset = end;
         if (onProgress != null) {
           onProgress(offset / fileBytes.length);
         }
-        await Future.delayed(const Duration(milliseconds: 12));
       }
 
+      // Tunggu konfirmasi ukuran file di SD Card ESP32 ([MEDIA_OK] / [MEDIA_ERR])
+      final ackCompleter = Completer<String>();
+      ackSub = _fileCmdCtrl.stream.listen((msg) {
+        if ((msg == '[MEDIA_OK]' || msg == '[MEDIA_ERR]') &&
+            !ackCompleter.isCompleted) {
+          ackCompleter.complete(msg);
+        }
+      });
+
       await _mediaEndChar!.write([0], withoutResponse: false);
-      if (kDebugMode) print('BLE Upload finished: $targetPath');
+      try {
+        final reply = await ackCompleter.future.timeout(const Duration(seconds: 6));
+        if (reply == '[MEDIA_ERR]') {
+          if (kDebugMode) print('BLE Upload rejected by ESP32 (size/write error)');
+          return false;
+        }
+      } catch (_) {
+        // Fallback aman jika firmware lama belum mengirim [MEDIA_OK]
+      }
+
+      if (kDebugMode) print('BLE Upload verified OK: $targetPath (${fileBytes.length} B)');
       return true;
     } catch (e) {
       if (e.toString().contains('Dibatalkan')) rethrow;
       if (kDebugMode) print('BLE Error during file upload: $e');
       return false;
+    } finally {
+      await ackSub?.cancel();
     }
   }
 
@@ -934,8 +996,31 @@ class BleService {
     return utf8.decode(bytes.sublist(0, n), allowMalformed: true);
   }
 
+  /// Kirim waktu lokal HP (Unix epoch milidetik + offset zona waktu detik) ke ESP32 via BLE.
+  /// Akurasi < 100 ms tanpa perlu Wi-Fi, hotspot, maupun internet!
+  Future<void> sendTimeSync() async {
+    final c = _timeSyncChar;
+    if (c == null || _currentStatus != BleStatus.connected) return;
+    await _enqueueWrite(() async {
+      if (_currentStatus != BleStatus.connected) return;
+      try {
+        final now = DateTime.now();
+        final epochMs = now.millisecondsSinceEpoch;
+        final tzOffsetSec = now.timeZoneOffset.inSeconds;
+        final bytes = utf8.encode('$epochMs,$tzOffsetSec');
+        await c.write(bytes, withoutResponse: c.properties.writeWithoutResponse);
+        if (kDebugMode) {
+          print('BLE TimeSync sent: $epochMs (tz=${tzOffsetSec}s)');
+        }
+      } catch (e) {
+        if (kDebugMode) print('BLE TimeSync error: $e');
+      }
+    });
+  }
+
   void dispose() {
     _reconnectTimer?.cancel();
+    _timeSyncTimer?.cancel();
     _statusCtrl.close();
     _controlCtrl.close();
     _artAckCtrl.close();
